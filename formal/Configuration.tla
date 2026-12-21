@@ -1,9 +1,5 @@
 --------------------------- MODULE Configuration ----------------------------
 EXTENDS History
-\* In stable A the successor is A. Joint(A,B) has successor B. The two
-\* actual transitions both cover the predecessor's successor and their own.
-Sets(old,next) == IF next={} THEN {old} ELSE {old,next}
-Successor(old,next) == IF next={} THEN old ELSE next
 THEOREM Joint ==
     ASSUME NEW a, NEW b, b#{}
     PROVE /\ Successor(a,{}) \in Sets(a,b)

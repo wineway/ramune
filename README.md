@@ -89,10 +89,10 @@ scripts/install_formal.sh
 cmake --build --preset release --target verify
 ```
 
-The installer writes only to `build/deps` and requires Linux x86-64, curl, and Java. The `verify` target runs TLAPS, TLC, deterministic C++ trace replay, and negative controls. To use existing installations, set `TLAPM` and `TLA2TOOLS`.
+The installer writes only to `build/deps` and requires Linux x86-64, curl, and Java. The `verify` target runs TLAPS, TLC, deterministic C++ trace replay, and negative controls. The release preset includes driver shutdown and failure traces. The core preset skips the C++ driver fixture. To use existing installations, set `TLAPM` and `TLA2TOOLS`.
 
 - [Protocol and application contract](docs/protocol.md) covers event lifetimes, the write path, read semantics, membership changes, recovery, and backpressure.
-- [Formal verification](docs/formal.md) describes the theorems, assumptions, model bounds, trace checks, and reproduction steps. The machine proofs cover the protocol abstraction. Finite traces connect it to the implementation.
+- [Formal verification](docs/formal.md) describes the protocol theorems and [how the state machines refine their contracts](docs/formal.md#state-machine-refinement). Finite C++ traces check the correspondence with the implementation.
 - [I/O and integration tests](docs/io.md) explains how to run the process tests, configure EFA and SPDK, and verify the drivers with a loopback target and PCI disabled.
 - [Performance results and reproduction](docs/performance.md) separates submission latency, arrival latency, throughput, overload, and fault injection. The local measurements do not cover physical EFA hardware or power cuts.
 

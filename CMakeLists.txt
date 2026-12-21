@@ -131,10 +131,16 @@ if(RAMUNE_TESTS AND PROJECT_IS_TOP_LEVEL)
                 set_tests_properties(bench_tcp PROPERTIES TIMEOUT 35)
             endif()
         endif()
+        set(verify_targets ramune_test_sim)
+        set(verify_args --sim "$<TARGET_FILE:ramune_test_sim>")
+        if(TARGET ramune_test_driver_trace)
+            list(APPEND verify_targets ramune_test_driver_trace)
+            list(APPEND verify_args --driver "$<TARGET_FILE:ramune_test_driver_trace>")
+        endif()
         add_custom_target(verify
             COMMAND Python3::Interpreter "${PROJECT_SOURCE_DIR}/scripts/verify.py"
-                --sim "$<TARGET_FILE:ramune_test_sim>"
-            DEPENDS ramune_test_sim
+                ${verify_args}
+            DEPENDS ${verify_targets}
             WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" USES_TERMINAL VERBATIM)
         if(TARGET ramune_io_bench AND TARGET ramune_test_nvme)
             set(RAMUNE_SPDK_DIR "${PROJECT_SOURCE_DIR}/build/deps/spdk" CACHE PATH

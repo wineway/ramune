@@ -21,7 +21,9 @@ def extract(rows):
         old = state[node]
         key = node, term
         sender, _, kind, epoch, seq, index = row["input"][:6]
-        if row["op"] == "M" and epoch == term:
+        # A blocked input cannot contribute evidence. A higher real term
+        # demotes the receiver before the reply is dispatched.
+        if row["op"] == "M" and row["status"] == 0 and epoch == old["term"] == term:
             origin = rows[row["origin"] - 1]
             if kind == 1 and old["role"] == 1:
                 voters[key][sender] = origin["media"]

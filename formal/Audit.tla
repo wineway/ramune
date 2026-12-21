@@ -19,6 +19,7 @@ authors == [c \in cs |-> [i \in 1..tips[c] |-> writer(c,i)]]
 last(c,k) ==
     LET s == {i \in 1..k : wins[c].log[i][2] \in {2,3}} \cup {0}
     IN CHOOSE i \in s : \A j \in s : i>=j
+latest == [c \in cs |-> [k \in 0..tips[c] |-> last(c,k)]]
 prev == [c \in cs |-> [k \in 0..tips[c] |->
            IF last(c,k)=0 THEN 0 ELSE last(c,last(c,k)-1)]]
 sets(c,k) ==
@@ -46,16 +47,18 @@ Rows == data.reads
 \* must always denote the same data as the originating leader's slot.
 LogContents == \A c \in cs : \A i \in 1..tips[c] :
                   wins[c].log[i]=wins[authors[c][i]].log[i]
-C == INSTANCE Certificates WITH E<-cs, D<-ds, Term<-terms, Order<-events,
+C == INSTANCE ConfigurationHistory WITH E<-cs, D<-ds, Term<-terms, Order<-events,
       Tail<-tails, Tip<-tips, W<-authors, Owner<-owners, Pos<-positions,
       Cap<-caps, Genesis<-mask(7), After<-dest, Family<-families,
-      Previous<-prev, Votes<-votes, Grant<-ledger, Acks<-acks, VT<-vt, VI<-vi
+      Previous<-prev, Votes<-votes, Grant<-ledger, Acks<-acks, VT<-vt, VI<-vi,
+      CfgIndex<-latest
 R(r) == INSTANCE ReadContract WITH E<-cs, D<-ds, Term<-terms, Order<-events,
       Tail<-tails, Tip<-tips, W<-authors, Owner<-owners, Pos<-positions,
       Cap<-caps, Genesis<-mask(7), After<-dest, Family<-families,
       Previous<-prev, Votes<-votes, Grant<-ledger, Acks<-acks, VT<-vt, VI<-vi,
       q<-r.q, decided<-times, mark<-r.mark, high<-r.high,
       replies<-mask(r.replies), applied<-r.applied
+ConfigurationEvidence == C!Recorded
 Audit == /\ LogContents /\ C!LocalRules /\ C!Rules
          /\ \A i \in DOMAIN Rows :
               LET r == Rows[i] IN R(r)!Timing /\ R(r)!Ready /\ R(r)!Confirmed

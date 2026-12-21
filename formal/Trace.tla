@@ -1,36 +1,28 @@
 ------------------------------ MODULE Trace ------------------------------
-EXTENDS Naturals, Sequences, FiniteSets, Json
+EXTENDS WriteTrace, ChangeTrace, AppendTrace, Json
 \* Replay the C++ simulator projection. Reconstruct the voting certificates,
 \* durable quorums, read invocation floors and abstract history from raw data.
 \* The simulator retains compacted entries for comparison with the oracle.
 Rows == ndJsonDeserialize("trace.jsonl")
-Nodes == 1..5
-Mask(v) == {i \in Nodes : (v \div (2^(i-1))) % 2 = 1}
-Majority(v,S) == 2*Cardinality(Mask(v) \cap S) > Cardinality(Mask(v))
-Quorum(p,S) == Majority(p.voters,S) /\ (p.joint=0 \/ Majority(p.joint,S))
-Pref(s,k) == SubSeq(s,1,k)
-Prefix(s,t) == Len(s)<=Len(t) /\ s=Pref(t,Len(s))
-Min(a,b) == IF a<b THEN a ELSE b
-At(s,k) == IF k=0 THEN 0 ELSE s[k][1]
-\* Entry positions are term, kind, voters, next voters and payload.
-\* RPC positions are from, to, type, term, sequence, index, previous term,
-\* leader commit and the append batch.
-Config(log) ==
-    LET cfg == {i \in DOMAIN log : log[i][2] \in {2,3}}
-        k == CHOOSE i \in cfg : \A j \in cfg : i>=j
-    IN IF cfg={} THEN <<7,0>> ELSE <<log[k][3],log[k][4]>>
 
-VARIABLES pc, nodes, history, leaders, ballots, reads, running, retained, valid
-vars == <<pc,nodes,history,leaders,ballots,reads,running,retained,valid>>
+VARIABLES pc, nodes, history, leaders, ballots, reads, running, retained,
+          elections, devices, goals, violations
+vars == <<pc,nodes,history,leaders,ballots,reads,running,retained,
+          elections,devices,goals,violations>>
 Empty == [role |-> 0, term |-> 0, durable |-> 0, commit |-> 0, applied |-> 0,
           snap |-> 0, voters |-> 7, joint |-> 0, hard |-> 0, vote |-> 0,
-          base |-> 0, round |-> 0, log |-> <<>>, media |-> <<>>]
+          base |-> 0, round |-> 0, log |-> <<>>, media |-> <<>>,
+          epoch |-> 1, pre |-> FALSE, blocked |-> FALSE, configIndex |-> 0,
+          target |-> 0, matches |-> [n \in Nodes |-> 0]]
 NoRead == [seq |-> 0, floor |-> 0, barrier |-> 0, replies |-> {}]
 Init == /\ pc=0 /\ nodes=[i \in Nodes |-> Empty] /\ history = <<>>
         /\ leaders={} /\ ballots={} /\ reads=[i \in Nodes |-> NoRead]
         /\ running=[i \in Nodes |-> 0]
         /\ retained=[i \in Nodes |-> 0]
-        /\ valid=TRUE
+        /\ elections=[i \in Nodes |-> NoElection]
+        /\ devices=[i \in Nodes |-> EmptyDevice]
+        /\ goals=[i \in Nodes |-> 0]
+        /\ violations={}
 
 Local(p,r) ==
     /\ r.step=pc+1 /\ r.role \in 0..2
@@ -57,11 +49,13 @@ Local(p,r) ==
 
 Proposal(p,r) ==
     IF r.op="W" THEN
-       IF r.accepted THEN /\ p.role=2 /\ r.role=2 /\ p.term=r.term
-                          /\ Len(r.commands)>0
-                          /\ r.log=p.log \o [i \in DOMAIN r.commands |->
-                                  <<p.term,0,0,0,r.commands[i]>>]
-       ELSE r.log=p.log
+       /\ r.accepted=(r.status=0)
+       /\ IF r.accepted THEN /\ p.role=2 /\ r.role=2 /\ p.term=r.term
+                             /\ Len(r.commands)>0 /\ r.io.kind=1
+                             /\ r.io.key[3]=Len(p.log)+1
+                             /\ r.log=p.log \o [i \in DOMAIN r.commands |->
+                                     <<p.term,0,0,0,r.commands[i]>>]
+          ELSE r.log=p.log
     ELSE ~r.accepted /\ r.commands= <<>>
 
 \* At most one ordered application span may be outstanding per replica.
@@ -133,14 +127,18 @@ Protect(p,r) ==
 Commit(p,r,h) ==
     LET value == Pref(r.log,r.commit)
         copy == Carriers(r)
+        config == IF p.role=2 THEN p ELSE r
     IN /\ Prefix(history,h) /\ Prefix(value,h)
        /\ IF Direct(p,r)
              THEN /\ At(r.log,r.commit)=r.term
-                  /\ Quorum(IF p.role=2 THEN p ELSE r,copy)
+                  /\ Quorum(config,copy)
+                  \* A removed leader clears match positions on step-down.
+                  \* Audit reconstructs its signers from received messages.
+                  /\ (r.role=2 => Quorum(config,{n \in copy : r.matches[n]>=r.commit}))
              ELSE h=history
 
 Confirm(p,r,b) ==
-    IF r.op="M" /\ r.input[3]=6 /\ r.input[4]=p.term /\ r.input[5]=b.seq
+    IF Action(p,r)="confirm" /\ r.input[5]=b.seq
     THEN [b EXCEPT !.replies=@ \cup {r.input[1]}] ELSE b
 Read(p,r,b) ==
     IF r.op="R" /\ p.round=0 /\ r.round#0
@@ -160,7 +158,18 @@ Next ==
            p == nodes[r.id]
            h == IF r.commit>Len(history) THEN Pref(r.log,r.commit) ELSE history
            b == Read(p,r,reads[r.id])
-       IN /\ valid'= (Local(p,r) /\ Proposal(p,r) /\ Delivery(r) /\ Wire(r) /\ Leader(p,r) /\ Commit(p,r,h) /\ ReadSafe(p,r,b))
+           d == devices[r.id]
+           next == Device(d,p,r)
+           checks == [replica |-> Local(p,r), proposal |-> Proposal(p,r),
+                      application |-> Delivery(r), wire |-> Wire(r), leader |-> Leader(p,r),
+                      commit |-> Commit(p,r,h), read |-> ReadSafe(p,r,b),
+                      election |-> Routing(p,r,elections[r.id]),
+                      barrier |-> WriteStep(d,p,r,next), membership |-> ChangeStep(p,r,goals[r.id]),
+                      append |-> AppendStep(p,r)]
+       IN /\ violations'={name \in DOMAIN checks : ~checks[name]}
+          /\ goals'=[goals EXCEPT ![r.id]=IF r.target=0 THEN 0 ELSE Goal(p,r,@)]
+          /\ devices'=[devices EXCEPT ![r.id]=next]
+          /\ elections'=[elections EXCEPT ![r.id]=Election(p,r,@)]
           /\ retained'=Protect(p,r)
           /\ running'=[running EXCEPT ![r.id]=Dispatched(r)]
           /\ pc'=pc+1
@@ -171,5 +180,5 @@ Next ==
           /\ reads'=[reads EXCEPT ![r.id]=IF r.round=0 THEN NoRead ELSE b]
 
 Spec == Init /\ [][Next]_vars
-Conforms == valid
+Conforms == violations={}
 ============================================================================

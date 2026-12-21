@@ -5,14 +5,17 @@ using namespace simulation;
 // Exact logical entries and the independently persisted image are exported.
 // No commit history or quorum decision from the simulation oracle is trusted
 // by the TLA+ consumer.
-void world::record(node_id id, char op, progress p, const message* input, number source,
-                   const proposals* submission, status code) {
+void world::record(node_id id, char op, progress p, observation event) {
     ++steps;
     if (!trace)
         return;
     auto& dst = *trace;
     auto& d = nodes[id].disk;
     auto& r = get(id);
+    const auto& [code, input, source, submission, requested, completion] = event;
+    auto encode_ticket = [&](ticket key) {
+        dst << '[' << key.incarnation << ',' << key.serial << ',' << key.first << ']';
+    };
     auto encode_payload = [&](const command& value) {
         constexpr std::string_view hex = "0123456789abcdef";
         for (auto b : value.view()) {
@@ -45,7 +48,24 @@ void world::record(node_id id, char op, progress p, const message* input, number
         << ",\"hard\":" << d.state.term << ",\"vote\":" << unsigned(d.state.vote)
         << ",\"base\":" << (d.base ? d.base->index : 0) << ",\"round\":" << r.read_round()
         << ",\"read\":" << out.readable.index << ",\"success\":" << out.readable.round
-        << ",\"origin\":" << source << ",\"input\":";
+        << ",\"status\":" << unsigned(code) << ",\"epoch\":" << r.limits().incarnation
+        << ",\"capacity\":" << r.limits().capacity << ",\"window\":" << r.limits().window
+        << ",\"pre\":" << (r.pre_electing() ? "true" : "false")
+        << ",\"blocked\":" << (p.barrier ? "true" : "false")
+        << ",\"configIndex\":" << p.config_index << ",\"requested\":" << requested
+        << ",\"target\":" << r.pending_change() << ",\"matches\":[";
+    for (node_id peer = 1; peer <= 5; ++peer) {
+        if (peer != 1)
+            dst << ',';
+        dst << r.match_index(peer);
+    }
+    dst << "],\"io\":{\"key\":";
+    encode_ticket(out.io.id);
+    dst << ",\"kind\":" << unsigned(out.io.type) << ",\"length\":" << out.io.batch.size()
+        << ",\"term\":" << out.io.state.term << ",\"vote\":" << unsigned(out.io.state.vote)
+        << "},\"completion\":";
+    encode_ticket(completion);
+    dst << ",\"origin\":" << source << ",\"input\":";
     if (input)
         encode_message(*input);
     else
@@ -113,6 +133,91 @@ void remote_quorum(std::ostream* trace) {
     w.restart(2);
     w.drain();
     CHECK(!w.unsafe_ack);
+}
+void transitions(std::ostream* trace) {
+    world w;
+    w.trace = trace;
+    // Reuse the first hard-state serial across a restart. Deliver the old
+    // callback while its successor is in flight.
+    CHECK(w.step(1, campaign{}, 'E') == status::ok);
+    w.media_write();
+    w.restart(1);
+    CHECK(w.step(1, campaign{}, 'E') == status::ok);
+    CHECK(w.callbacks.front().second.id.serial == w.writes.front().op.id.serial);
+    w.notify();
+    CHECK(w.state(1).barrier && w.out.sends.empty());
+    w.drain();
+    w.pulses(1);
+    CHECK(w.state(1).state == role::leader);
+
+    // A higher-term grant must first drain a remote-only commit, then
+    // wait for the new term and vote to be persisted together.
+    CHECK(w.propose(1, 500) == status::ok);
+    w.drain(1);
+    CHECK(w.state(1).durable < w.state(1).commit);
+    CHECK(w.step(2, campaign{}, 'E') == status::ok);
+    w.media_write(1);
+    w.notify();
+    CHECK(w.net.front().header.to == 1);
+    w.deliver();
+    CHECK(w.state(1).barrier && !w.out.io.id.serial && w.out.sends.empty());
+    CHECK(w.propose(1, 501) == status::busy);
+    w.media_write();
+    w.notify();
+    CHECK(w.out.io.type == operation::hard && w.out.io.state.vote == 2);
+    w.media_write();
+    CHECK(w.state(1).barrier);
+    w.notify();
+    CHECK(w.out.sends.size() == 1 && w.out.sends[0].type == rpc::voted);
+    w.drain();
+    w.pulses(2);
+
+    // Lose one local-only command. The next leader's no-op must replace
+    // the conflicting entry without discarding the preceding commit.
+    CHECK(w.propose(2, 502) == status::ok);
+    w.net.clear();
+    w.drain();
+    const auto conflict = w.state(2).last;
+    CHECK(conflict > w.state(2).commit);
+    w.elect(1);
+    CHECK(w.get(2).view(conflict, 1).front().type == kind::noop);
+
+    // New writes can pass during catch-up. Once the learner reaches the
+    // original goal, the leader stops admission until local writes drain.
+    CHECK(w.propose(1, 503) == status::ok);
+    CHECK(w.step(1, reconfigure{11}, 'C') == status::ok);
+    const auto goal = w.state(1).last;
+    CHECK(w.propose(1, 504) == status::ok);
+    w.drain(1);
+    w.pulses(1, 3, 1);
+    CHECK(w.get(1).match_index(4) >= goal && w.state(1).durable < goal);
+    CHECK(w.propose(1, 505) == status::busy);
+    w.drain();
+    w.pulses(1);
+    CHECK(w.state(1).config == configuration{11});
+
+    // A committed configuration and drained disk suffice even if an
+    // ordinary entry after that configuration is still uncommitted.
+    CHECK(w.propose(1, 506) == status::ok);
+    w.net.clear();
+    w.drain();
+    CHECK(w.state(1).commit < w.state(1).last);
+    CHECK(w.step(1, reconfigure{3}, 'C') == status::ok);
+    CHECK(w.state(1).config.next == 3 && w.state(1).barrier);
+    w.drain();
+    w.pulses(1);
+    CHECK(w.state(1).config == configuration{3});
+
+    // Publishing a checkpoint is independent of a pre-vote. The barrier
+    // suppresses input until completion without canceling the round.
+    CHECK(w.step(2, pre_election{}, 'V') == status::ok);
+    w.checkpoint_at(2);
+    CHECK(w.state(2).barrier && w.get(2).pre_electing());
+    CHECK(w.step(2, pulse{}, 'H') == status::busy);
+    w.drain();
+    CHECK(!w.state(2).barrier && w.get(2).pre_electing());
+    w.pulses(1, 1);
+    CHECK(!w.get(2).pre_electing());
 }
 void membership(std::ostream* trace) {
     world w;
@@ -467,7 +572,7 @@ int main(int argc, char** argv) {
         const std::string scenario = argc > 5 ? argv[5] : "remote";
         if (scenario != "remote" && scenario != "membership" && scenario != "pipeline" &&
             scenario != "random" && scenario != "churn" && scenario != "retire" &&
-            scenario != "compacted")
+            scenario != "compacted" && scenario != "transitions")
             throw std::invalid_argument("unknown scenario");
         auto trace = [&](std::string_view name) -> std::ostream* {
             return file.is_open() && name == scenario ? &file : nullptr;
@@ -479,6 +584,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         remote_quorum(trace("remote"));
+        transitions(trace("transitions"));
         membership(trace("membership"));
         pipeline(trace("pipeline"));
         removed_author(trace("retire"));

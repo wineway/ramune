@@ -85,6 +85,14 @@ struct replica {
     number read_floor{};
     number retained{}; // Oracle state only. Not restored into a restarted core.
 };
+struct observation {
+    status code{};
+    const message* input{};
+    number source{};
+    const proposals* submission{};
+    members requested{};
+    ticket completion{};
+};
 class world {
 public:
     std::array<replica, 6> nodes{};
@@ -197,8 +205,7 @@ public:
         if (out.restore)
             ++installs;
     }
-    void record(node_id id, char op, progress p, const message* input = nullptr, number at = 0,
-                const proposals* submission = nullptr, status code = status::ok);
+    void record(node_id id, char op, progress p, observation event = {});
     template <class E>
     status step(node_id id, E ev, char op, number source = 0) {
         auto pre = state(id);
@@ -211,12 +218,18 @@ public:
             writes.emplace_back(id, out.io);
         for (auto& m : out.sends)
             net.emplace_back(m, steps + 1);
-        if constexpr (std::is_same_v<E, message>)
-            record(id, op, state(id), &ev, source);
-        else if constexpr (std::is_same_v<E, proposals>)
-            record(id, op, state(id), nullptr, 0, &ev, s);
-        else
-            record(id, op, state(id));
+        observation event{.code = s};
+        if constexpr (std::is_same_v<E, message>) {
+            event.input = &ev;
+            event.source = source;
+        } else if constexpr (std::is_same_v<E, proposals>) {
+            event.submission = &ev;
+        } else if constexpr (std::is_same_v<E, reconfigure>) {
+            event.requested = ev.voters;
+        } else if constexpr (std::is_same_v<E, persisted>) {
+            event.completion = ev.id;
+        }
+        record(id, op, state(id), event);
         return s;
     }
     void restart(node_id id) {
@@ -243,11 +256,12 @@ public:
         auto r = std::move(writes.at(i));
         writes.erase(writes.begin() + std::ptrdiff_t(i));
         auto id = r.node;
-        callbacks.emplace_back(id, persisted{r.op.id});
+        const auto key = r.op.id;
+        callbacks.emplace_back(id, persisted{key});
         nodes[id].disk.finish(std::move(r), committed);
         verify_media(id);
         out.reset();
-        record(id, 'D', state(id));
+        record(id, 'D', state(id), {.completion = key});
     }
     void notify(std::size_t i = 0) {
         auto cb = callbacks.at(i);

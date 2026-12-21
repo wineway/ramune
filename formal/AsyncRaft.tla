@@ -103,10 +103,13 @@ Propose(i,v) ==
     \* Values includes the abstract entry for a winner's no-op.
     /\ (Voter(i) \/ (PendingFinal(i) /\ Last(log[i]) < term[i] /\ v \in Values))
     /\ \/ v \in Values
-       \/ /\ "members" \in Features /\ Ready(i) /\ commit[i] = Len(log[i])
+       \* Only the preceding configuration must be committed. Later
+       \* ordinary entries must be durable but can still lack a quorum.
+       \/ /\ "members" \in Features /\ Ready(i)
           /\ disk[i] = Len(log[i])
           /\ \/ v = "joint" /\ ~Has(log[i],"joint")
-             \/ v = "final" /\ Has(log[i],"joint") /\ ~Has(log[i],"final")
+             \/ v = "final" /\ Has(Pref(log[i],commit[i]),"joint")
+                            /\ ~Has(log[i],"final")
     /\ log' = [log EXCEPT ![i] = Append(@,[term |-> term[i],value |-> v])]
     /\ read' = IF v \notin Values /\ read.owner = i THEN Idle ELSE read
     /\ UNCHANGED <<term,vote,role,disk,votes,matched,commit,applied,snap,elected,history>>
