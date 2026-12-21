@@ -35,6 +35,15 @@ public:
 
     void schedule_pulse(deadline now) noexcept { pulse_at_ = after(now, settings_.heartbeat); }
 
+    void observe(role previous, role current, bool reset_timeout, clock_source auto& clock) {
+        if (reset_timeout || (previous == role::leader && current != role::leader)) {
+            reset(clock());
+        }
+        if (previous != current && (current == role::leader || current == role::candidate)) {
+            schedule_pulse(clock());
+        }
+    }
+
     enum class action { idle, heartbeat, campaign };
 
     [[nodiscard]] action poll(deadline now, role state, bool pre_electing) noexcept {

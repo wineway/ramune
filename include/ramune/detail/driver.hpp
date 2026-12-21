@@ -24,13 +24,17 @@ class driver {
     Machine& machine_;
     [[no_unique_address]] Time time_;
     election_timer timer_;
-    bool closing_{}, failed_{}, running_{};
+
+    // Failure fences the protocol. Stop additionally requests a drain,
+    // preserving a prior failure even when the last device callback arrives.
+    enum class phase : std::uint8_t { serving, failed, draining, draining_failed };
+    phase state_{phase::serving};
+    bool in_transition_{};
     effects out_{192}; // At most three packets per peer in one transition.
     image queued_checkpoint_;
     std::vector<output> results_;
     std::vector<command> encoded_;
     requests requests_;
-    members requested_{};
     std::optional<rt::promise<void>> closed_;
     group_stats counters_;
 
@@ -68,23 +72,35 @@ class driver {
         return true;
     }
 
-    [[gnu::cold]] void fail() {
-        failed_ = true;
+    bool draining() const noexcept {
+        return state_ == phase::draining || state_ == phase::draining_failed;
+    }
+
+    bool failed() const noexcept {
+        return state_ == phase::failed || state_ == phase::draining_failed;
+    }
+
+    void leave_service(phase next) {
+        state_ = next;
         queued_checkpoint_.reset();
         requests_.stop();
     }
 
+    [[gnu::cold]] void fail() {
+        leave_service(draining() ? phase::draining_failed : phase::failed);
+    }
+
     status unavailable() const noexcept {
-        if (failed_) {
+        switch (state_) {
+        case phase::serving:
+            return in_transition_ ? status::busy : status::ok;
+        case phase::draining:
+            return status::closed;
+        case phase::failed:
+        case phase::draining_failed:
             return status::failed;
         }
-        if (closing_) {
-            return status::closed;
-        }
-        if (running_) {
-            return status::busy;
-        }
-        return status::ok;
+        std::unreachable();
     }
 
     [[nodiscard]] bool expired(deadline until) { return until != no_deadline && until <= time_(); }
@@ -112,65 +128,40 @@ class driver {
         }
     }
 
-    // All networking happens after durable barrier checks in core.
-    void dispatch(progress old) try {
-        auto p = protocol_.inspect();
-        if (p.state == role::failed) {
-            fail();
-            return;
-        }
+    bool submit_storage() {
         if (out_.restore && !activate_install(out_.restore->data)) {
-            fail();
-            return;
+            return false;
         }
-        if (out_.io.id.serial) {
-            if (out_.io.type == operation::install && !stage_install(out_.io.checkpoint->data)) {
-                fail();
-                return;
-            }
-            ++counters_.writes;
-            if (!store_.submit(out_.io)) {
-                fail();
-                return;
-            }
+        const auto& io = out_.io;
+        if (!io.id.serial) {
+            return true;
         }
+        if (io.type == operation::install && !stage_install(io.checkpoint->data)) {
+            return false;
+        }
+        ++counters_.writes;
+        return store_.submit(io);
+    }
+
+    void send_messages() {
         for (const auto& m : out_.sends) {
             ++counters_.sends;
             if (!net_.send(m)) {
                 ++counters_.dropped;
             }
         }
-        if (out_.reset_timeout || (p.state != role::leader && old.state == role::leader)) {
-            timer_.reset(time_());
+    }
+
+    // Restore before acknowledging an install. Normal appends submit and
+    // replicate in the same turn. Only the protocol decides when to wait.
+    void dispatch(const progress& previous) try {
+        const auto current = protocol_.inspect();
+        if (current.state == role::failed || !submit_storage()) {
+            return fail();
         }
-        if ((p.state == role::leader || p.state == role::candidate) && old.state != p.state) {
-            timer_.schedule_pulse(time_());
-        }
-        auto& change = requests_.change;
-        if (change.active() && p.term == change.position().term.value &&
-            p.config.voters == requested_ && !p.config.next && p.config_index <= p.commit) {
-            change.resolve({p.config_index});
-        }
-        auto& snapshot = requests_.snapshot;
-        if (snapshot.active() && p.snapshot >= snapshot.position().index.value) {
-            snapshot.finish(status::ok);
-        }
-        if (old.state == role::leader && p.state != role::leader) {
-            requests_.step_down();
-            return;
-        }
-        if (p.state != role::leader) {
-            return;
-        }
-        for (number k = old.commit + 1; k <= p.commit; ++k) {
-            requests_.at({k}).complete({{p.term}, {k}}, wait_for::committed);
-        }
-        auto& read = requests_.read;
-        if (out_.readable.round) {
-            read.resolve({out_.readable.index});
-        } else if (read.active() && !protocol_.read_round()) {
-            read.finish(status::unknown);
-        }
+        send_messages();
+        timer_.observe(previous.state, current.state, out_.reset_timeout, time_);
+        requests_.advance(previous, current, out_.readable, protocol_.read_round());
     } catch (...) {
         // A synchronous adapter exception may follow submission. Never
         // report a known rejection for an already admitted request.
@@ -182,18 +173,18 @@ class driver {
         auto old = protocol_.inspect();
         auto s = protocol_.step(ev, out_);
         dispatch(old);
-        return failed_ ? status::failed : s;
+        return failed() ? status::failed : s;
     }
 
-    void publish_when_drained() {
+    bool publish_when_drained() {
         if (!queued_checkpoint_ || protocol_.writing()) {
-            return;
+            return false;
         }
         auto candidate = std::exchange(queued_checkpoint_, {});
-        auto s = drive(ramune::checkpoint{candidate});
-        if (s != status::ok) {
+        if (auto s = drive(ramune::checkpoint{candidate}); s != status::ok) {
             requests_.snapshot.finish(s);
         }
+        return true;
     }
 
     void apply_pending(application a) {
@@ -249,7 +240,7 @@ class driver {
         if (queued_checkpoint_ || expired(until)) {
             return status::busy;
         }
-        transition guard(running_);
+        transition guard(in_transition_);
         const auto old = inspect();
         auto code = protocol_.step(proposals{values}, out_);
         if (code == status::ok) {
@@ -282,7 +273,7 @@ class driver {
         if (request.active() || expired(until)) {
             return resolved(status::busy);
         }
-        transition guard(running_);
+        transition guard(in_transition_);
         const auto old = inspect();
         rt::promise<result> promise;
         auto future = promise.get_future();
@@ -293,11 +284,73 @@ class driver {
         } else {
             requests_.bind(request, {{old.term}, {}}, until, wait_for::applied, std::move(promise));
             if constexpr (std::same_as<Event, ramune::reconfigure>) {
-                requested_ = event.voters;
+                requests_.requested_voters = event.voters;
             }
         }
         dispatch(old);
         return future;
+    }
+
+    void expire(deadline now) {
+        const bool abort = requests_.expire(now, counters_);
+        if (queued_checkpoint_ && !requests_.snapshot.active()) {
+            queued_checkpoint_.reset();
+        }
+        if (abort) {
+            drive(abort_read{protocol_.read_round()});
+        }
+    }
+
+    bool poll_storage(std::size_t budget) {
+        std::size_t consumed = 0;
+        for (; consumed < budget; ++consumed) {
+            auto event = store_.poll();
+            if (!event) {
+                break;
+            }
+            // An earlier completion in the same batch may have fenced us.
+            if (state_ == phase::serving) {
+                drive(*event);
+            }
+        }
+        return consumed != 0;
+    }
+
+    bool tick(deadline now) {
+        using enum election_timer::action;
+        switch (timer_.poll(now, inspect().state, protocol_.pre_electing())) {
+        case heartbeat:
+            drive(pulse{});
+            return true;
+        case campaign:
+            drive(ramune::pre_election{});
+            return true;
+        case idle:
+            return false;
+        }
+        std::unreachable();
+    }
+
+    bool serve(deadline now) {
+        bool work = publish_when_drained();
+        if (failed()) {
+            return true;
+        }
+        if (const auto next = protocol_.pending_application(); next.first) {
+            apply_pending(next);
+            work = true;
+        }
+        if (!failed()) {
+            work |= tick(now);
+        }
+        return work;
+    }
+
+    void finish_close() {
+        if (store_.idle() && closed_) {
+            closed_->set_value();
+            closed_.reset();
+        }
     }
 
 public:
@@ -323,7 +376,7 @@ public:
 
     [[nodiscard]] progress inspect() const noexcept {
         auto p = protocol_.inspect();
-        if (failed_) {
+        if (failed()) {
             p.state = role::failed;
         }
         return p;
@@ -431,7 +484,7 @@ public:
         if (p.barrier || requests_.snapshot.active() || expired(until)) {
             return resolved(status::busy);
         }
-        transition guard(running_);
+        transition guard(in_transition_);
         rt::promise<result> promise;
         auto future = promise.get_future();
         requests_.bind(requests_.snapshot, {{p.term}, {snap->index}}, until, wait_for::applied,
@@ -445,7 +498,7 @@ public:
         if (auto s = unavailable(); s != status::ok) {
             return s;
         }
-        transition guard(running_);
+        transition guard(in_transition_);
         if (m.type == rpc::pre_vote && timer_.recent_leader(time_())) {
             return status::busy;
         }
@@ -471,71 +524,34 @@ public:
         if (auto s = unavailable(); s != status::ok) {
             return s;
         }
-        transition guard(running_);
+        transition guard(in_transition_);
         return drive(ramune::campaign{});
     }
 
-    // At most one bounded application span and budget device callbacks.
+    // Device completions are drained in every phase. Only a serving group
+    // expires requests, advances the protocol or applies the next span.
     bool poll(std::size_t budget = 16) {
-        if (running_) {
+        if (in_transition_) {
             return false;
         }
-        transition guard(running_);
-        bool work = false;
+        transition guard(in_transition_);
         try {
             const auto now = time_();
-            if (!closing_ && !failed_) {
-                const bool abort = requests_.expire(now, counters_);
-                if (queued_checkpoint_ && !requests_.snapshot.active()) {
-                    queued_checkpoint_.reset();
-                }
-                if (abort) {
-                    drive(abort_read{protocol_.read_round()});
-                }
+            if (state_ == phase::serving) {
+                expire(now);
             }
-            for (std::size_t i = 0; i < budget; ++i) {
-                auto event = store_.poll();
-                if (!event) {
-                    break;
-                }
-                work = true;
-                if (!closing_ && !failed_) {
-                    drive(*event);
-                }
-            }
-            if (closing_ || failed_) {
-                if (closing_ && store_.idle() && closed_) {
-                    closed_->set_value();
-                    closed_.reset();
-                }
+            const bool work = poll_storage(budget);
+            switch (state_) {
+            case phase::serving:
+                return serve(now) || work;
+            case phase::draining:
+            case phase::draining_failed:
+                finish_close();
+                return work;
+            case phase::failed:
                 return work;
             }
-            if (queued_checkpoint_ && !protocol_.writing()) {
-                publish_when_drained();
-                if (failed_) {
-                    return true;
-                }
-                work = true;
-            }
-            if (const auto next = protocol_.pending_application(); next.first) {
-                apply_pending(next);
-                work = true;
-            }
-            if (failed_) {
-                return true;
-            }
-            using enum election_timer::action;
-            switch (timer_.poll(now, inspect().state, protocol_.pre_electing())) {
-            case heartbeat:
-                drive(pulse{});
-                return true;
-            case campaign:
-                drive(ramune::pre_election{});
-                return true;
-            case idle:
-                return work;
-            }
-            return work;
+            std::unreachable();
         } catch (...) {
             fail();
             return true;
@@ -543,21 +559,19 @@ public:
     }
 
     [[nodiscard]] bool cancel(log_position id) {
-        if (running_) {
+        if (in_transition_) {
             return false;
         }
-        transition guard(running_);
+        transition guard(in_transition_);
         return requests_.cancel(id);
     }
 
     void stop() {
-        if (closing_) {
+        if (draining()) {
             return;
         }
-        transition guard(running_);
-        closing_ = true;
-        queued_checkpoint_.reset();
-        requests_.stop();
+        transition guard(in_transition_);
+        leave_service(failed() ? phase::draining_failed : phase::draining);
     }
 
     [[nodiscard]] rt::future<void> close() {
@@ -567,13 +581,10 @@ public:
         stop();
         closed_.emplace();
         auto f = closed_->get_future();
-        if (store_.idle()) {
-            closed_->set_value();
-            closed_.reset();
-        }
+        finish_close();
         return f;
     }
 
-    [[nodiscard]] bool drained() const noexcept { return closing_ && store_.idle() && !closed_; }
+    [[nodiscard]] bool drained() const noexcept { return draining() && store_.idle() && !closed_; }
 };
 } // namespace ramune::detail

@@ -19,7 +19,7 @@ function(ramune_warnings target)
     target_compile_options(${target} PRIVATE
         $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow>)
 endfunction()
-add_library(ramune_core src/core.cpp)
+add_library(ramune_core src/core.cpp src/messages.cpp src/replication.cpp)
 add_library(ramune::core ALIAS ramune_core)
 target_include_directories(ramune_core PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>")
 target_compile_features(ramune_core PUBLIC cxx_std_26)

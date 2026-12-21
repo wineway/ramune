@@ -48,6 +48,31 @@ One ACK can cover an entire matching prefix when consecutive entries such as 12 
 
 A follower receiving a shorter duplicate request can acknowledge only through that request’s endpoint. It keeps any longer matching suffix. If the follower has compacted the probed position, its rejection includes the snapshot boundary term and the next index. The leader can verify the boundary and skip redundant retries. Increasing `match_index` still requires a replication ACK tied to a sequence number.
 
+## Reading the state transitions
+
+[Each step](../include/ramune/core.hpp) consumes one event and produces one set of effects. Leadership, storage and membership can advance independently. A leader can therefore process a replication ACK during an ordinary local append.
+
+| Decision | Where to look | Transition rule |
+| --- | --- | --- |
+| Incoming RPC | [Role and RPC table](../src/messages.cpp) | Validate the envelope, process its term, then use the resulting role's column. Pre-votes carry advisory terms. A higher real term always selects the follower column. |
+| Election | [Election handlers](../src/core.cpp) | A timeout starts a pre-vote. A preliminary quorum starts a campaign. A candidate counts its own vote and solicits votes only after persistence. A quorum elects the leader. |
+| Follower log | [Append plan](../src/replication.cpp) | Check the prefix and suffix before choosing rejection, a duplicate, extension or replacement. Both new and duplicate entries require durable coverage before an ACK. |
+| Exclusive storage | [Write barrier](../include/ramune/detail/barrier.hpp) | A term or vote change goes from `open` to `draining` to `submitted`. Exclusive writes on a drained log start at `submitted`. Only a successful matching completion reopens the barrier and releases a deferred reply. |
+| Membership | [Membership phases](../src/core.cpp) | The leader tracks learner catch-up and draining locally. The latest logged configuration and its commit status determine the joint and final phases, including after recovery. |
+
+A pre-candidate still reports `role::follower` through `inspect()`. Use `pre_electing()` to distinguish it. While an exclusive barrier is closed, the core accepts only `persisted`, `executed` and `abort_read`. A failed replica rejects every event.
+
+The [driver](../include/ramune/detail/driver.hpp) installs a restored image before sending its ACK. It submits writes, sends messages, updates election timers and then [settles requests](../include/ramune/detail/pending.hpp). A final configuration can remove the leader in the same step that completes a membership request. That request resolves before the remaining leadership-dependent requests become uncertain.
+
+| Driver phase | New request | Device completions | Next event |
+| --- | --- | --- | --- |
+| `serving` | Check admission | Advance the protocol | Stop starts draining. An adapter or protocol failure enters `failed`. |
+| `failed` | `failed` | Discard | Stop enters `draining_failed`. |
+| `draining` | `closed` | Discard | An adapter failure enters `draining_failed`. |
+| `draining_failed` | `failed` | Discard | The failure remains visible through shutdown. |
+
+Both draining phases finish `close()` when the device becomes idle. A failed group still needs `stop()` or `close()` to enter a draining phase.
+
 ## Application API
 
 Use [group.hpp](../include/ramune/group.hpp) on the owning shard. [matching.cpp](../examples/matching.cpp) shows how to register a group with a [shard](../include/ramune/shard.hpp) and run a client coroutine. The transport, storage and state machine must outlive the group. Finish the group's tasks and drain its I/O before releasing those objects.

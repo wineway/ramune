@@ -1,17 +1,16 @@
 #include <cassert>
-#include <limits>
 #include <ramune/core.hpp>
 
 namespace ramune {
 namespace {
-constexpr number limit = std::numeric_limits<number>::max() / 2;
+using detail::log_limit;
 
 [[gnu::cold]] void invalid(const char* why) {
     throw std::invalid_argument(why);
 }
 
 bool valid_snapshot(const snapshot& snap, const options& opt, number term) noexcept {
-    return snap.index && snap.index < limit && snap.term && snap.term <= term &&
+    return snap.index && snap.index < log_limit && snap.term && snap.term <= term &&
            snap.config.voters && snap.config_index <= snap.index &&
            (snap.config_index || snap.config == configuration{opt.initial}) &&
            snap.data.size() <= opt.snapshot_limit;
@@ -26,7 +25,7 @@ options validate(options opts, const recovery& initial) {
         opts.capacity > UINT32_MAX || !opts.snapshot_limit) {
         invalid("invalid Raft options");
     }
-    if (hard.term >= limit || hard.vote > 64 || (!hard.term && hard.vote) ||
+    if (hard.term >= log_limit || hard.vote > 64 || (!hard.term && hard.vote) ||
         (initial.base && !valid_snapshot(*initial.base, opts, hard.term)) ||
         initial.suffix.size() > opts.capacity) {
         invalid("invalid recovery metadata");
@@ -53,33 +52,31 @@ core::core(options opts, const recovery& initial)
     durable_ = last_;
 }
 
+role core::public_role() const noexcept {
+    switch (state_) {
+    case phase::follower:
+    case phase::pre_candidate:
+        return role::follower;
+    case phase::candidate:
+        return role::candidate;
+    case phase::leader:
+        return role::leader;
+    case phase::failed:
+        return role::failed;
+    }
+    std::unreachable();
+}
+
 progress core::inspect() const noexcept {
-    return {role_,    leader_, hard_.term, last_,         durable_, commit_,
-            applied_, start(), config_,    config_index_, blocked()};
+    return {public_role(), leader_, hard_.term, last_,         durable_,          commit_,
+            applied_,      start(), config_,    config_index_, barrier_.blocked()};
 }
 
 number core::match_index(node_id id) const noexcept {
     if (id == opt_.self) {
         return durable_;
     }
-    return bit(id) && role_ == role::leader ? replication_.match(id) : 0;
-}
-
-entries core::view(number first, std::size_t count) const noexcept {
-    if (first <= start() || first > last_) {
-        return {};
-    }
-    return log_.view({first}, std::min(count, std::size_t(last_ - first + 1)));
-}
-
-number core::term_at(number i) const noexcept {
-    if (i > last_ || i < start()) {
-        return 0;
-    }
-    if (i == start()) {
-        return base_ ? base_->term : 0;
-    }
-    return log_.at({i}).term;
+    return bit(id) && state_ == phase::leader ? replication_.match(id) : 0;
 }
 
 configuration core::config_at(number i, number& origin) const {
@@ -102,13 +99,13 @@ configuration core::config_at(number i, number& origin) const {
 
 void core::refresh() {
     // Force a search even if the old cached configuration was truncated.
-    config_index_ = limit;
+    config_index_ = log_limit;
     config_ = config_at(last_, config_index_);
     read_ = {};
 }
 
 bool core::space(std::size_t n, std::size_t reserve) const noexcept {
-    return n <= opt_.window && last_ < limit - n &&
+    return n <= opt_.window && last_ < log_limit - n &&
            last_ - start() + n + reserve <= opt_.capacity &&
            last_ - std::min(durable_, applied_) + n <= opt_.window;
 }
@@ -120,23 +117,30 @@ bool core::valid_extension(configuration c, entries data, number previous,
             return false;
         }
         previous = e.term;
-        if (e.type == kind::joint) {
+        if (e.type != kind::data && e.value.size) {
+            return false;
+        }
+        switch (e.type) {
+        case kind::data:
+        case kind::noop:
+            if (e.config != configuration{}) {
+                return false;
+            }
+            break;
+        case kind::joint:
             if (c.next || e.config.voters != c.voters || !e.config.next ||
                 e.config.next == c.voters) {
                 return false;
             }
             c = e.config;
-        } else if (e.type == kind::final) {
+            break;
+        case kind::final:
             if (!c.next || e.config.voters != c.next || e.config.next) {
                 return false;
             }
             c = e.config;
-        } else if (e.type != kind::data && e.type != kind::noop) {
-            return false;
-        } else if (e.config != configuration{}) {
-            return false;
-        }
-        if (e.type != kind::data && e.value.size) {
+            break;
+        default:
             return false;
         }
     }
@@ -153,21 +157,19 @@ void core::append(number term, kind type, configuration config, const command& p
     }
 }
 
-message core::packet(node_id to, rpc type) const noexcept {
-    return {opt_.group, opt_.self, to, type, hard_.term};
-}
-
-void core::demote(node_id leader) noexcept {
-    role_ = role::follower;
-    leader_ = leader;
+void core::reset_leadership(phase next) noexcept {
+    assert(next == phase::follower || next == phase::pre_candidate || next == phase::candidate);
+    state_ = next;
+    leader_ = 0;
     read_ = {};
-    pre_round_ = preliminary_ = votes_ = target_ = 0;
+    pre_round_ = votes_ = 0;
+    change_ = {};
     learned_ = commit_;
     resend_ = false;
 }
 
 bool core::can_campaign() const {
-    if (role_ == role::leader || role_ == role::failed) {
+    if (state_ == phase::leader || state_ == phase::failed) {
         return false;
     }
     if (config_.all() & bit(opt_.self)) {
@@ -177,52 +179,81 @@ bool core::can_campaign() const {
     // prevent a joint quorum from electing any of the remaining voters.
     // Allow it to finish the change using only votes and durable ACKs
     // from the new set. It cannot accept proposals or read requests.
-    if (config_.next || config_index_ <= commit_) {
+    if (membership() != change_phase::final_pending) {
         return false;
     }
     number ci;
     return (config_at(config_index_ - 1, ci).all() & bit(opt_.self)) != 0;
 }
 
-status core::handle(pre_election, effects& out) {
+status core::campaign_status() const {
     if (!can_campaign()) {
         return status::invalid;
     }
-    if (writing() || last_ - start() == opt_.capacity || last_ >= limit - 1 ||
-        hard_.term >= limit - 1) {
+    // A recovered suffix may exceed the normal window. Only a free slot
+    // for the leader's no-op is required for an election to make progress.
+    if (writing() || last_ - start() == opt_.capacity || last_ >= log_limit - 1 ||
+        hard_.term >= log_limit - 1) {
         return status::busy;
     }
-    demote();
-    preliminary_ = bit(opt_.self);
+    return status::ok;
+}
+
+status core::handle(pre_election, effects& out) {
+    if (auto s = campaign_status(); s != status::ok) {
+        return s;
+    }
+    reset_leadership(phase::pre_candidate);
     pre_round_ = ++serial_;
-    if (config_.quorum(preliminary_)) {
+    votes_ = bit(opt_.self);
+    if (config_.quorum(votes_)) {
         return handle(campaign{}, out);
     }
-    return handle(pulse{}, out);
+    solicit_votes(out);
+    return status::ok;
 }
 
 status core::handle(campaign, effects& out) {
-    if (!can_campaign()) {
-        return status::invalid;
+    if (auto s = campaign_status(); s != status::ok) {
+        return s;
     }
-    // Reopening a log resets applied to the checkpoint. The recovered stable
-    // suffix can be longer than the steady-state proposal window, yet its
-    // commitment can only be learned by electing a leader and appending a no-op.
-    if (writing() || last_ - start() == opt_.capacity || last_ >= limit - 1 ||
-        hard_.term >= limit - 1) {
-        return status::busy;
-    }
-    demote();
-    role_ = role::candidate;
+    reset_leadership(phase::candidate);
     hard_ = {hard_.term + 1, opt_.self};
-    hard_dirty_ = true;
+    barrier_.hard_state_changed();
     out.reset_timeout = true;
     return status::ok;
 }
 
+void core::solicit_votes(effects& out) {
+    assert(!barrier_.blocked());
+    const bool preliminary = state_ == phase::pre_candidate;
+    each(config_.all() & ~votes_, [&](node_id id) {
+        auto m = packet(id, preliminary ? rpc::pre_vote : rpc::vote);
+        m.index = last_;
+        m.log_term = term_at(last_);
+        if (preliminary) {
+            m.term = hard_.term + 1;
+            m.seq = pre_round_;
+            m.commit = opt_.incarnation;
+        }
+        out.sends.push_back(m);
+    });
+}
+
+void core::count_vote(node_id id, effects& out) {
+    assert(state_ == phase::candidate && !barrier_.blocked());
+    votes_ |= bit(id);
+    if (config_.quorum(votes_)) {
+        win(out);
+    } else if (id == opt_.self) {
+        // The durable self-vote opens the round.
+        solicit_votes(out);
+    }
+}
+
 void core::win(effects& out) {
-    assert(role_ == role::candidate && !writing());
-    role_ = role::leader;
+    assert(state_ == phase::candidate && !writing());
+    state_ = phase::leader;
     leader_ = opt_.self;
     replication_.begin_term(config_.all() & ~bit(opt_.self), {last_});
     append({hard_.term, kind::noop});
@@ -230,21 +261,14 @@ void core::win(effects& out) {
     broadcast(out);
 }
 
-void core::hard_barrier(effects& out) {
-    assert(durable_ == last_ && !barrier_.id.serial);
-    barrier_ = {{opt_.incarnation, ++serial_, 0}, operation::hard, hard_};
-    out.io = barrier_;
-    hard_dirty_ = false;
-}
-
 void core::issue(operation op, number first, std::size_t count, effects& out) {
-    assert(!out.io.id.serial && !blocked());
+    assert(!out.io.id.serial && !barrier_.blocked());
     const auto batch = view(first, count);
     assert(batch.size() == count && count);
     out.io = {{opt_.incarnation, ++serial_, first}, op, hard_, batch};
     if (op == operation::replace || (config_index_ >= first && config_index_ < first + count)) {
         // One drained barrier for truncation and configuration transitions.
-        barrier_ = out.io;
+        barrier_.submit(out.io);
     } else {
         auto& s = log_.metadata({first});
         s.serial = serial_;
@@ -253,16 +277,17 @@ void core::issue(operation op, number first, std::size_t count, effects& out) {
 }
 
 status core::handle(proposals ev, effects& out) {
-    if (role_ != role::leader) {
+    if (state_ != phase::leader) {
         return status::not_leader;
     }
     if (ev.values.empty() || ev.values.size() > opt_.batch) {
         return status::invalid;
     }
-    if (!(config_.all() & bit(opt_.self)) || !space(ev.values.size(), target_ ? 3 : 2)) {
+    if (!(config_.all() & bit(opt_.self)) || !space(ev.values.size(), change_.target ? 3 : 2)) {
         return status::busy;
     }
-    if ((target_ && catchup_ == 0) || (config_.next && config_index_ <= commit_)) {
+    const auto stage = membership();
+    if (stage == change_phase::draining || stage == change_phase::joint_committed) {
         return status::busy;
     }
     for (const auto& c : ev.values) {
@@ -279,51 +304,71 @@ status core::handle(proposals ev, effects& out) {
     return status::ok;
 }
 
-void core::advance_commit() {
+bool core::advance_commit() {
     if (commit_ == last_) {
-        return;
+        return false;
     }
     const auto k = replication_.quorum_index(config_, opt_.self, {durable_}).value;
-    // Older terms are committed only indirectly by a current-term entry.
-    if (k > commit_ && term_at(k) == hard_.term) {
-        commit_ = k;
-        if (!(config_.all() & bit(opt_.self)) && config_index_ <= commit_) {
-            demote();
-        }
+    // Older terms are committed only indirectly through a current-term entry.
+    if (k <= commit_ || term_at(k) != hard_.term) {
+        return false;
     }
+    commit_ = k;
+    return true;
+}
+
+void core::advance_leader(effects& out) {
+    if (advance_commit() && !(config_.all() & bit(opt_.self)) && config_index_ <= commit_) {
+        return reset_leadership(phase::follower);
+    }
+    if (std::exchange(resend_, false)) {
+        broadcast(out);
+    }
+    if (!out.io.id.serial && (config_.next || change_.target)) {
+        advance_change(out);
+    }
+    read_.advance(applied_, config_, out);
+}
+
+void core::schedule_application(effects& out) {
+    if (dispatched_ || applied_ >= commit_ || barrier_.blocked()) {
+        return;
+    }
+    auto batch = view(applied_ + 1, std::min<number>(opt_.apply_budget, commit_ - applied_));
+    assert(!batch.empty());
+    dispatched_ = applied_ + batch.size();
+    out.apply = {applied_ + 1, batch};
 }
 
 void core::advance(effects& out) {
-    if (hard_dirty_ && last_ == durable_) {
-        hard_barrier(out);
-    }
-    if (blocked()) {
-        return;
-    }
-    if (role_ == role::leader) {
-        advance_commit();
-        if (role_ == role::leader) {
-            if (resend_) {
-                resend_ = false;
-                broadcast(out);
-            }
-            if (!out.io.id.serial && (config_.next || target_)) {
-                change(out);
-            }
-            if (read_.round && applied_ >= read_.barrier && config_.quorum(read_.replies)) {
-                out.readable = {read_.round, read_.barrier};
-                read_ = {};
-            }
+    using barrier = detail::write_barrier::phase;
+    switch (barrier_.state()) {
+    case barrier::draining:
+        if (last_ == durable_) {
+            out.io = {{opt_.incarnation, ++serial_, 0}, operation::hard, hard_};
+            barrier_.submit(out.io);
         }
-    } else if (role_ == role::follower) {
+        return;
+    case barrier::submitted:
+        return;
+    case barrier::open:
+        break;
+    }
+
+    switch (state_) {
+    case phase::leader:
+        advance_leader(out);
+        break;
+    case phase::follower:
+    case phase::pre_candidate:
         commit_ = std::max(commit_, std::min(learned_, durable_));
+        break;
+    case phase::candidate:
+        break;
+    case phase::failed:
+        std::unreachable();
     }
-    if (!dispatched_ && applied_ < commit_ && !blocked()) {
-        auto batch = view(applied_ + 1, std::min<number>(opt_.apply_budget, commit_ - applied_));
-        assert(!batch.empty());
-        dispatched_ = applied_ + batch.size();
-        out.apply = {applied_ + 1, batch};
-    }
+    schedule_application(out);
 }
 
 status core::handle(executed ev, effects&) {
@@ -335,317 +380,43 @@ status core::handle(executed ev, effects&) {
     return status::ok;
 }
 
-void core::replicate(node_id id, bool heartbeat, effects& out) {
-    if (heartbeat) {
-        replication_.heartbeat(id);
-    }
-    const auto before = out.sends.size();
-    // One new packet per peer per transition. Further proposals fill
-    // the window independently. ACKs release cumulative slots.
-    if (replication_.can_send(id, {last_})) {
-        const auto next = replication_.next(id);
-        const bool snapshot_needed = next <= start();
-        auto m = packet(id, snapshot_needed ? rpc::install : rpc::append);
-        m.seq = ++serial_;
-        m.commit = commit_;
-        number through;
-        if (snapshot_needed) {
-            m.index = start();
-            m.log_term = base_->term;
-            m.checkpoint = base_;
-            through = start();
-        } else {
-            m.index = next - 1;
-            m.log_term = term_at(m.index);
-            m.batch = view(next, opt_.batch);
-            through = m.index + m.batch.size();
-        }
-        replication_.sent(id, m.seq, {through});
-        out.sends.push_back(std::move(m));
-    }
-    if (heartbeat && (out.sends.size() == before || out.sends.back().type == rpc::install)) {
-        // Independent heartbeat. Never use an optimistic send cursor as
-        // evidence for commitment at the follower.
-        auto m = packet(id, rpc::append);
-        m.index = std::max(start(), replication_.match(id));
-        m.log_term = term_at(m.index);
-        m.commit = commit_;
-        out.sends.push_back(m);
-    }
-}
-
-void core::broadcast(effects& out) {
-    each((config_.all() | target_) & ~bit(opt_.self),
-         [&](node_id id) { replicate(id, false, out); });
-}
-
 status core::handle(pulse, effects& out) {
-    if (pre_round_) {
-        each(config_.all() & ~preliminary_, [&](node_id id) {
-            auto m = packet(id, rpc::pre_vote);
-            m.term = hard_.term + 1;
-            m.seq = pre_round_;
-            m.index = last_;
-            m.log_term = term_at(last_);
-            m.commit = opt_.incarnation;
-            out.sends.push_back(m);
-        });
-        return status::ok;
-    }
-    if (role_ == role::candidate) {
-        // Retry transiently lost vote requests in the same term. Only a
-        // durable self-vote can reach this action.
-        each(config_.all() & ~votes_, [&](node_id id) {
-            auto v = packet(id, rpc::vote);
-            v.index = last_;
-            v.log_term = term_at(last_);
-            out.sends.push_back(v);
-        });
-        return status::ok;
-    }
-    if (role_ != role::leader) {
+    switch (state_) {
+    case phase::follower:
         return status::not_leader;
-    }
-    each((config_.all() | target_) & ~bit(opt_.self), [&](node_id id) {
-        replicate(id, true, out);
-        if (read_.round && !(read_.replies & bit(id))) {
-            auto m = packet(id, rpc::probe);
-            m.seq = read_.round;
-            out.sends.push_back(m);
-        }
-    });
-    return status::ok;
-}
-
-void core::response(const message& m, effects& out) {
-    if (!m.seq || !((config_.all() | target_) & bit(m.from))) {
-        return;
-    }
-    if (replication_.respond(m, {last_}, [this](number i) { return term_at(i); })) {
-        replicate(m.from, false, out);
-    }
-}
-
-void core::acknowledge(node_id to, number seq, number through, effects& out) {
-    if (!seq) {
-        return;
-    }
-    assert(through <= durable_);
-    auto r = packet(to, rpc::ack);
-    r.seq = seq;
-    r.index = through;
-    out.sends.push_back(r);
-}
-
-void core::receive_append(const message& m, effects& out) {
-    auto reject = [&](number next, number boundary_term = 0) {
-        if (!m.seq) {
-            return;
-        }
-        auto r = packet(m.from, rpc::reject);
-        r.seq = m.seq;
-        r.index = next;
-        r.log_term = boundary_term;
-        out.sends.push_back(r);
-    };
-    if (m.index < start()) {
-        return reject(start() + 1, term_at(start()));
-    }
-    if (m.index > last_) {
-        return reject(last_ + 1);
-    }
-    if (term_at(m.index) != m.log_term) {
-        auto n = m.index;
-        const auto bad = term_at(n);
-        while (n > start() + 1 && term_at(n - 1) == bad) {
-            --n;
-        }
-        return reject(n);
-    }
-    const auto end = m.index + m.batch.size();
-    auto first = m.index + 1;
-    for (; first <= std::min(end, last_); ++first) {
-        const auto& e = m.batch[first - 1 - m.index];
-        if (log_.at({first}).term != e.term) {
-            break;
-        }
-        if (!(log_.at({first}) == e)) {
-            return reject(first);
-        }
-    }
-    if (first <= end) {
-        const bool conflict = first <= last_;
-        auto incoming = m.batch.subspan(first - 1 - m.index);
-        if (first <= commit_ || end - start() > opt_.capacity ||
-            end - std::min(durable_, first - 1) > opt_.window ||
-            (writing() && (conflict || std::ranges::any_of(incoming, &entry::membership)))) {
-            return reject(first);
-        }
-        number ci;
-        if (!valid_extension(config_at(first - 1, ci), incoming, term_at(first - 1), hard_.term)) {
-            return reject(first);
-        }
-        if (conflict) {
-            last_ = durable_ = first - 1;
-            learned_ = std::min(learned_, last_);
-            refresh();
-        }
-        for (const auto& value : incoming) {
-            append(value);
-        }
-        issue(conflict ? operation::replace : operation::append, first, incoming.size(), out);
-    }
-    learned_ = std::max(learned_, std::min(m.commit, end));
-    if (end <= durable_) {
-        acknowledge(m.from, m.seq, end, out);
-    } else if (m.seq) {
-        auto& s = log_.metadata({end});
-        s.ack = m.seq;
-        s.ack_term = m.term;
-        s.sender = m.from;
-    }
-}
-
-status core::handle(const message& m, effects& out) {
-    if (m.group != opt_.group || m.to != opt_.self || !bit(m.from) || m.from == opt_.self ||
-        !m.term || m.term >= limit || m.index >= limit || m.log_term > m.term ||
-        m.batch.size() > opt_.batch || (m.type != rpc::append && !m.batch.empty()) ||
-        (m.type == rpc::install) != bool(m.checkpoint) ||
-        std::to_underlying(m.type) > std::to_underlying(rpc::pre_voted)) {
-        return status::invalid;
-    }
-    // Prospective terms are advisory. Only the normal campaign path can
-    // change term or record a vote. A live leader ignores the preflight.
-    if (m.type == rpc::pre_vote) {
-        if (role_ == role::leader || !m.seq || writing()) {
-            return status::busy;
-        }
-        if (m.term <= hard_.term) {
-            out.sends.push_back(packet(m.from, rpc::reject));
-            return status::ok;
-        }
-        auto local = term_at(last_);
-        if (m.log_term > local || (m.log_term == local && m.index >= last_)) {
-            auto reply = packet(m.from, rpc::pre_voted);
-            reply.term = m.term;
-            reply.seq = m.seq;
-            reply.commit = m.commit;
-            out.sends.push_back(reply);
-        }
+    case phase::pre_candidate:
+    case phase::candidate:
+        solicit_votes(out);
         return status::ok;
-    }
-    if (m.type == rpc::pre_voted) {
-        if (pre_round_ && m.seq == pre_round_ && m.term == hard_.term + 1 &&
-            m.commit == opt_.incarnation) {
-            preliminary_ |= bit(m.from);
-            if (config_.quorum(preliminary_)) {
-                return handle(campaign{}, out);
+    case phase::leader:
+        each((config_.all() | change_.target) & ~bit(opt_.self), [&](node_id id) {
+            replicate(id, true, out);
+            if (read_.round && !(read_.replies & bit(id))) {
+                auto m = packet(id, rpc::probe);
+                m.seq = read_.round;
+                out.sends.push_back(m);
             }
-        }
+        });
         return status::ok;
+    case phase::failed:
+        return status::failed;
     }
-    if (m.term < hard_.term) {
-        if (m.type == rpc::append || m.type == rpc::install || m.type == rpc::probe ||
-            m.type == rpc::vote) {
-            out.sends.push_back(packet(m.from, rpc::reject));
-        }
-        return status::ok;
-    }
-    const bool higher = m.term > hard_.term;
-    if (higher) {
-        demote();
-        hard_ = {m.term, 0};
-        hard_dirty_ = true;
-    }
-    if (m.type == rpc::vote) {
-        const auto local = term_at(last_);
-        const bool fresh = m.log_term > local || (m.log_term == local && m.index >= last_);
-        if (fresh && (!hard_.vote || hard_.vote == m.from)) {
-            pre_round_ = preliminary_ = 0;
-            if (!hard_.vote) {
-                hard_.vote = m.from;
-                hard_dirty_ = true;
-            }
-            auto grant = packet(m.from, rpc::voted);
-            if (hard_dirty_) {
-                after_hard_ = grant;
-            } else {
-                out.sends.push_back(grant);
-            }
-            out.reset_timeout = true;
-        }
-        return status::ok;
-    }
-    if (m.type == rpc::append || m.type == rpc::install || m.type == rpc::probe) {
-        if (role_ == role::leader || (leader_ && leader_ != m.from)) {
-            return status::invalid;
-        }
-        if (role_ != role::follower) {
-            demote(m.from);
-        }
-        leader_ = m.from;
-        pre_round_ = preliminary_ = 0;
-        out.reset_timeout = true;
-        if (m.type == rpc::probe) {
-            auto r = packet(m.from, rpc::confirmed);
-            r.seq = m.seq;
-            if (higher) {
-                after_hard_ = r;
-            } else {
-                out.sends.push_back(r);
-            }
-        } else if (higher) {
-            // Drop the borrowed payload. Solicit a retry once term is stable.
-            auto r = packet(m.from, rpc::reject);
-            r.seq = m.seq;
-            r.index = last_ + 1;
-            after_hard_ = r;
-        } else if (m.type == rpc::append) {
-            receive_append(m, out);
-        } else {
-            install(m, out);
-        }
-        return status::ok;
-    }
-    if (higher) {
-        return status::ok;
-    }
-    if (role_ == role::candidate && m.type == rpc::voted) {
-        votes_ |= bit(m.from);
-        if (config_.quorum(votes_)) {
-            win(out);
-        }
-    } else if (role_ == role::leader) {
-        if (m.type == rpc::ack || m.type == rpc::reject) {
-            response(m, out);
-        }
-        if (m.type == rpc::confirmed && m.seq && read_.round == m.seq) {
-            read_.replies |= bit(m.from);
-        }
-    }
-    return status::ok;
+    std::unreachable();
 }
 
 void core::release_barrier(effects& out) {
-    auto b = std::exchange(barrier_, {});
+    auto b = barrier_.release(out);
     switch (b.type) {
     case operation::hard:
-        if (role_ == role::candidate) {
-            votes_ = bit(opt_.self);
-            if (config_.quorum(votes_)) {
-                win(out);
-            } else {
-                handle(pulse{}, out);
-            }
-        } else if (after_hard_.to) {
-            out.sends.push_back(std::exchange(after_hard_, {}));
+        if (state_ == phase::candidate) {
+            count_vote(opt_.self, out);
         }
         break;
     case operation::append:
     case operation::replace: {
         durable_ = last_;
         auto& s = log_.metadata({last_});
-        if (role_ == role::leader) {
+        if (state_ == phase::leader) {
             resend_ = true;
         } else if (s.ack_term == hard_.term && s.sender == leader_) {
             acknowledge(s.sender, s.ack, last_, out);
@@ -660,7 +431,6 @@ void core::release_barrier(effects& out) {
         base_ = b.checkpoint;
         refresh();
         out.restore = base_;
-        out.sends.push_back(std::exchange(after_install_, {}));
         break;
     case operation::publish:
         base_ = std::move(b.checkpoint);
@@ -672,49 +442,54 @@ status core::handle(persisted ev, effects& out) {
     if (!ev.id.serial || ev.id.incarnation != opt_.incarnation) {
         return status::invalid;
     }
-    if (barrier_.id == ev.id) {
-        if (!ev.success) {
-            role_ = role::failed;
-            return status::failed;
+    const bool exclusive = barrier_.matches(ev.id);
+    if (!exclusive) {
+        if (ev.id.first <= durable_ || ev.id.first > last_) {
+            return status::invalid;
         }
-        release_barrier(out);
-        return status::ok;
+        const auto& op = log_.metadata({ev.id.first});
+        if (!op.length || op.serial != ev.id.serial || op.complete) {
+            return status::invalid;
+        }
     }
-    if (ev.id.first <= durable_ || ev.id.first > last_) {
-        return status::invalid;
-    }
-    auto& op = log_.metadata({ev.id.first});
-    if (!op.length || op.serial != ev.id.serial || op.complete) {
-        return status::invalid;
-    }
+    // A failed callback for an obsolete ticket cannot fence the current replica.
     if (!ev.success) {
-        role_ = role::failed;
+        state_ = phase::failed;
         return status::failed;
     }
-    op.complete = true;
-    number seq = 0, through = 0;
-    while (durable_ < last_ && log_.metadata({durable_ + 1}).complete) {
-        const auto count = log_.metadata({durable_ + 1}).length;
-        assert(count);
-        if (role_ == role::follower && !hard_dirty_) {
-            for (number i = durable_ + 1; i <= durable_ + count; ++i) {
-                const auto& s = log_.metadata({i});
-                if (s.ack && s.ack_term == hard_.term && s.sender == leader_) {
-                    through = i;
-                    seq = s.ack;
-                }
-            }
-        }
-        durable_ += count;
-    }
-    if (seq) {
-        acknowledge(leader_, seq, through, out);
+    if (exclusive) {
+        release_barrier(out);
+    } else {
+        log_.metadata({ev.id.first}).complete = true;
+        complete_appends(out);
     }
     return status::ok;
 }
 
+void core::complete_appends(effects& out) {
+    const auto previous = durable_;
+    while (durable_ < last_) {
+        const auto& op = log_.metadata({durable_ + 1});
+        if (!op.complete) {
+            break;
+        }
+        assert(op.length);
+        durable_ += op.length;
+    }
+    if (state_ != phase::follower || barrier_.blocked()) {
+        return;
+    }
+    // A single cumulative ACK covers all newly contiguous appends.
+    for (auto i = durable_; i > previous; --i) {
+        const auto& s = log_.metadata({i});
+        if (s.ack && s.ack_term == hard_.term && s.sender == leader_) {
+            return acknowledge(leader_, s.ack, i, out);
+        }
+    }
+}
+
 status core::handle(read_request, effects& out) {
-    if (role_ != role::leader) {
+    if (state_ != phase::leader) {
         return status::not_leader;
     }
     if (!ready() || read_.round || !(config_.all() & bit(opt_.self))) {
@@ -730,49 +505,68 @@ status core::handle(read_request, effects& out) {
 }
 
 status core::handle(reconfigure ev, effects& out) {
-    if (role_ != role::leader) {
+    if (state_ != phase::leader) {
         return status::not_leader;
     }
     if (!ev.voters || ev.voters == config_.voters) {
         return status::invalid;
     }
-    if (!ready() || target_ || config_.next || config_index_ > commit_ ||
-        last_ - start() + 3 > opt_.capacity) {
+    if (!ready() || membership() != change_phase::stable || last_ - start() + 3 > opt_.capacity) {
         return status::busy;
     }
-    target_ = ev.voters;
-    catchup_ = last_;
-    each(target_ & ~config_.voters, [&](node_id id) {
+    change_ = {ev.voters, last_};
+    each(change_.target & ~config_.voters, [&](node_id id) {
         replication_.add_learner(id);
         replicate(id, false, out);
     });
     return status::ok;
 }
 
-void core::change(effects& out) {
-    if (!ready() || config_index_ > commit_) {
+// Derive the replicated stages from the log. Recovery, suffix replacement
+// and snapshot installation all change the phase without a second state copy.
+core::change_phase core::membership() const noexcept {
+    if (change_.target) {
+        return change_.through ? change_phase::catching_up : change_phase::draining;
+    }
+    if (config_.next) {
+        return config_index_ > commit_ ? change_phase::joint_pending
+                                       : change_phase::joint_committed;
+    }
+    return config_index_ > commit_ ? change_phase::final_pending : change_phase::stable;
+}
+
+void core::advance_change(effects& out) {
+    if (!ready()) {
         return;
     }
-    if (target_ && catchup_) {
+    switch (membership()) {
+    case change_phase::catching_up: {
         bool caught = true;
-        each(target_ & ~config_.all(), [&](node_id id) {
-            if (replication_.match(id) < catchup_) {
-                caught = false;
-            }
-        });
+        each(change_.target & ~config_.all(),
+             [&](node_id id) { caught &= replication_.match(id) >= change_.through; });
         if (!caught) {
             return;
         }
-        catchup_ = 0;
+        change_.through = 0;
+        [[fallthrough]];
     }
-    if (writing() || !space(1)) {
-        return;
-    }
-    if (config_.next) {
+    case change_phase::draining:
+        if (writing() || !space(1)) {
+            return;
+        }
+        append({hard_.term, kind::joint, {config_.voters, change_.target}});
+        change_ = {};
+        break;
+    case change_phase::joint_committed:
+        if (writing() || !space(1)) {
+            return;
+        }
         append({hard_.term, kind::final, {config_.next}});
-    } else {
-        append({hard_.term, kind::joint, {config_.voters, target_}});
-        target_ = 0;
+        break;
+    case change_phase::stable:
+    case change_phase::joint_pending:
+    case change_phase::final_pending:
+        return;
     }
     issue(operation::append, last_, 1, out);
 }
@@ -790,13 +584,13 @@ status core::handle(checkpoint ev, effects& out) {
     if (writing()) {
         return status::busy;
     }
-    barrier_ = {{opt_.incarnation, ++serial_, s->index},
-                operation::publish,
-                hard_,
-                {},
-                std::move(ev.value),
-                true};
-    out.io = barrier_;
+    out.io = {{opt_.incarnation, ++serial_, s->index},
+              operation::publish,
+              hard_,
+              {},
+              std::move(ev.value),
+              true};
+    barrier_.submit(out.io);
     return status::ok;
 }
 
@@ -826,12 +620,13 @@ void core::install(const message& m, effects& out) {
         last_ = durable_ = learned_ = commit_;
         refresh();
     }
-    barrier_ = {
+    out.io = {
         {opt_.incarnation, ++serial_, s.index}, operation::install, hard_, {}, m.checkpoint, keep};
-    out.io = barrier_;
-    after_install_ = packet(m.from, rpc::ack);
-    after_install_.seq = m.seq;
-    after_install_.index = s.index;
+    barrier_.submit(out.io);
+    auto ack = packet(m.from, rpc::ack);
+    ack.seq = m.seq;
+    ack.index = s.index;
+    barrier_.reply(std::move(ack), out);
 }
 
 } // namespace ramune

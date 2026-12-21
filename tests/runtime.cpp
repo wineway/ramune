@@ -172,15 +172,107 @@ void adapter_failure() {
     CHECK(pending.get().code == status::unknown);
     CHECK(g.inspect().state == role::failed);
     CHECK(g.propose(command("x")).get().code == status::failed);
+    CHECK(!g.drained());
     auto closed = g.close();
+    CHECK(!closed.is_ready() && !g.drained());
     g.poll();
     closed.get();
     CHECK(g.drained());
+    CHECK(g.inspect().state == role::failed && g.campaign() == status::failed);
     shard owner(net);
     owner.add(g);
     CHECK(owner.poll(rt::poll_phase::running) == rt::poll_result::busy);
     CHECK(owner.failed());
     CHECK(owner.poll(rt::poll_phase::draining) == rt::poll_result::drained);
+}
+
+struct delayed_storage : memory_storage {
+    using memory_storage::memory_storage;
+    bool fail_next{};
+    number fail_at{};
+
+    std::optional<persisted> poll() {
+        if (std::exchange(fail_next, false)) {
+            throw std::runtime_error("poll failure");
+        }
+        auto event = memory_storage::poll();
+        if (event && fail_at && event->id.first == fail_at) {
+            event->success = false;
+        }
+        return event;
+    }
+};
+
+void failure_during_poll() {
+    options o{.initial = 1, .capacity = 16, .window = 8, .batch = 4};
+    faulty_transport net;
+    delayed_storage store(o);
+    counter app;
+    group g(o, net, store, app);
+    CHECK(g.campaign() == status::ok && g.poll());
+    auto committed = g.propose(command("a"), wait_for::committed);
+    auto failed = g.propose(command("b"));
+    store.fail_at = g.inspect().last;
+    auto later = g.propose(command("c"));
+    CHECK(g.poll(3) && store.idle());
+    CHECK(committed.get().code == status::ok && failed.get().code == status::unknown);
+    CHECK(later.get().code == status::unknown && g.inspect().state == role::failed);
+    CHECK(g.inspect().commit == 2 && g.inspect().applied == 1 && app.sum == 0);
+    CHECK(!g.drained());
+    auto done = g.close();
+    CHECK(done.is_ready() && g.drained());
+}
+
+void shutdown_transitions() {
+    for (bool fault : {false, true}) {
+        options o{.initial = 1, .capacity = 16, .window = 8, .batch = 4};
+        faulty_transport net;
+        delayed_storage store(o);
+        counter app;
+        group g(o, net, store, app);
+        CHECK(g.campaign() == status::ok && g.poll());
+        auto first = g.propose(command("a"));
+        auto second = g.propose(command("b"));
+        const auto before = g.inspect();
+        auto done = g.close();
+        g.stop();
+        CHECK(!done.is_ready() && !g.drained() && g.campaign() == status::closed);
+        CHECK(first.get().code == status::unknown && second.get().code == status::unknown);
+        CHECK(!g.poll(0) && !done.is_ready());
+        if (fault) {
+            store.fail_next = true;
+            CHECK(g.poll(1) && !done.is_ready() && !g.drained());
+            CHECK(g.campaign() == status::failed && g.inspect().state == role::failed);
+        }
+        CHECK(g.poll(1) && !g.drained() && !done.is_ready());
+        CHECK(g.poll(1) && g.drained() && done.is_ready());
+        done.get();
+        CHECK(g.inspect().applied == before.applied && app.sum == 0);
+        CHECK(g.propose(command("c")).get().code == (fault ? status::failed : status::closed));
+    }
+}
+
+void removal_completes_change() {
+    mailbox boxes[3];
+    owner a(boxes, 1), b(boxes, 2), c(boxes, 3);
+    auto run = [&] {
+        for (unsigned step = 0; step < 20; ++step) {
+            for (auto* n : {&a, &b, &c}) {
+                n->net.poll(16, [&](const message& m) { n->g.receive(m); });
+                n->g.poll();
+            }
+        }
+    };
+    CHECK(a.g.campaign() == status::ok);
+    run();
+    CHECK(a.g.inspect().commit == 1);
+    auto change = a.g.reconfigure(bit(2) | bit(3));
+    run();
+    CHECK(change.is_ready());
+    auto result = change.get();
+    CHECK(result.code == status::ok && result.index == 3);
+    CHECK(a.g.inspect().state == role::follower && a.g.inspect().commit == result.index);
+    CHECK(a.g.propose(command("x")).get().code == status::not_leader);
 }
 void removed_server_timeout() {
     mailbox boxes[4];
@@ -304,6 +396,9 @@ int main() {
     removed_server_timeout();
     checkpoint_pressure();
     adapter_failure();
+    failure_during_poll();
+    shutdown_transitions();
+    removal_completes_change();
     mailbox boxes[3];
     owner* instances[3]{};
     rt::scheduler_options opts;

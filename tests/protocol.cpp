@@ -169,6 +169,30 @@ void votes_and_conflicts() {
     CHECK(e.sends[0].index == 2 && e.apply.batch[0] == replacement[0]);
     CHECK(r.inspect().commit == 2);
 }
+void replace_joint_suffix() {
+    const entry prefix{1, kind::noop};
+    const entry old_joint{1, kind::joint, {7, 11}};
+    core r({.self = 2, .capacity = 16, .window = 8, .batch = 4},
+           recovery{{2, 1}, {}, {prefix, old_joint}});
+    effects e;
+    // Replacing the uncommitted joint entry starts from the original
+    // configuration. A final entry based on the discarded suffix is invalid.
+    std::array batch{prefix, entry{2, kind::final, {11}}};
+    message append{1, 1, 2, rpc::append, 2, 9, 0, 0, 1, batch};
+    CHECK(r.step(append, e) == status::ok);
+    CHECK(e.sends.size() == 1 && e.sends.front().type == rpc::reject);
+    CHECK(!e.io.id.serial && r.view(2, 1).front() == old_joint);
+    CHECK(r.inspect().config == old_joint.config && r.inspect().durable == 2);
+
+    batch[1] = entry{2, kind::joint, {7, 19}};
+    CHECK(r.step(append, e) == status::ok);
+    CHECK(e.io.type == operation::replace && e.io.id.first == 2 && e.sends.empty());
+    CHECK(r.inspect().config == batch[1].config && r.inspect().durable == 1);
+    CHECK(r.step(persisted{e.io.id}, e) == status::ok);
+    CHECK(e.sends.size() == 1 && e.sends.front().type == rpc::ack);
+    CHECK(r.inspect().config_index == 2 && r.inspect().durable == 2);
+}
+
 void long_recovery() {
     options o{.capacity = 32, .window = 3, .batch = 2, .apply_budget = 2};
     recovery recovered{{1, 1}, {}, std::vector<entry>(22, entry{1})};
@@ -226,6 +250,113 @@ void preliminary_votes() {
     CHECK(e.sends.size() == 2 && e.sends.front().type == rpc::vote);
     r.step(yes, e);
     CHECK(r.inspect().state == role::candidate);
+}
+
+void leadership_transitions() {
+    core r({.incarnation = 3, .capacity = 16, .window = 8, .batch = 4});
+    effects e;
+    CHECK(r.step(pre_election{}, e) == status::ok);
+    const auto round = e.sends.front().seq;
+    CHECK(r.inspect().state == role::follower && r.pre_electing());
+    CHECK(r.step(message{1, 2, 1, rpc::voted, 1}, e) == status::ok);
+    CHECK(!r.pre_electing() && r.inspect().term == 1 && r.inspect().barrier);
+    CHECK(e.sends.empty() && e.io.type == operation::hard);
+    CHECK(r.step(persisted{e.io.id}, e) == status::ok);
+    CHECK(e.sends.empty() && !r.inspect().barrier);
+
+    // A delayed advisory reply cannot start a real election.
+    CHECK(r.step(message{1, 2, 1, rpc::pre_voted, 2, round, 0, 0, 3}, e) == status::ok);
+    CHECK(!e.io.id.serial && r.inspect().term == 1);
+    CHECK(r.step(campaign{}, e) == status::ok);
+    const auto vote = e.io.id;
+    CHECK(r.inspect().state == role::candidate && e.sends.empty());
+    CHECK(r.step(pulse{}, e) == status::busy);
+    CHECK(r.step(persisted{vote}, e) == status::ok && e.sends.size() == 2);
+    CHECK(r.step(message{1, 2, 1, rpc::voted, 2}, e) == status::ok);
+    const auto noop = e.io.id;
+    CHECK(r.inspect().state == role::leader && e.sends.size() == 2);
+
+    // Prospective terms are advisory even at a leader with an outstanding WAL write.
+    CHECK(r.step(message{1, 2, 1, rpc::pre_vote, 99, 1}, e) == status::busy);
+    CHECK(r.step(message{1, 2, 1, rpc::pre_voted, 99, 1}, e) == status::ok);
+    CHECK(r.inspect().state == role::leader && r.inspect().term == 2);
+    CHECK(r.step(message{1, 2, 1, rpc::probe, 2, 7}, e) == status::invalid);
+    CHECK(r.step(message{1, 2, 1, rpc::append, 1, 8}, e) == status::ok);
+    CHECK(e.sends.size() == 1 && e.sends[0].type == rpc::reject && !e.reset_timeout);
+
+    // The higher-term probe demotes immediately but its reply waits for two events.
+    CHECK(r.step(message{1, 3, 1, rpc::probe, 3, 9}, e) == status::ok);
+    CHECK(r.inspect().state == role::follower && r.inspect().leader == 3);
+    CHECK(r.inspect().barrier && e.sends.empty() && !e.io.id.serial && e.reset_timeout);
+    CHECK(r.step(persisted{noop}, e) == status::ok);
+    const auto hard = e.io.id;
+    CHECK(e.sends.empty() && e.io.type == operation::hard && e.io.state.term == 3);
+    CHECK(r.step(message{1, 2, 1, rpc::vote, 4}, e) == status::busy);
+    CHECK(r.step(persisted{hard}, e) == status::ok && !r.inspect().barrier);
+    CHECK(e.sends.size() == 1 && e.sends[0].type == rpc::confirmed && e.sends[0].seq == 9);
+    CHECK(r.step(message{1, 2, 1, rpc::append, 3}, e) == status::invalid);
+    CHECK(r.step(message{1, 3, 1, static_cast<rpc>(255), 4}, e) == status::invalid);
+    CHECK(r.inspect().term == 3 && !r.inspect().barrier);
+}
+
+void same_term_leader_contact() {
+    for (auto event : {rpc::append, rpc::probe}) {
+        core r({.capacity = 16, .window = 8, .batch = 4});
+        effects e;
+        CHECK(r.step(campaign{}, e) == status::ok);
+        CHECK(r.step(persisted{e.io.id}, e) == status::ok);
+        CHECK(r.step(message{1, 2, 1, event, 1, 77}, e) == status::ok);
+        CHECK(r.inspect().state == role::follower && r.inspect().leader == 2);
+        CHECK(e.reset_timeout && e.sends.size() == 1 && e.sends.front().seq == 77);
+        CHECK(r.step(message{1, 3, 1, rpc::voted, 1}, e) == status::ok);
+        CHECK(e.sends.empty() && r.inspect().state == role::follower);
+        CHECK(r.step(pre_election{}, e) == status::ok);
+        CHECK(r.pre_electing());
+        CHECK(r.step(message{1, 2, 1, event, 1, 78}, e) == status::ok);
+        CHECK(!r.pre_electing() && r.inspect().leader == 2 && e.reset_timeout);
+        CHECK(r.step(pulse{}, e) == status::not_leader);
+    }
+}
+
+void membership_admission() {
+    core r({.initial = 1, .capacity = 16, .window = 8, .batch = 4});
+    effects e;
+    CHECK(r.step(campaign{}, e) == status::ok);
+    CHECK(r.step(persisted{e.io.id}, e) == status::ok);
+    CHECK(r.step(persisted{e.io.id}, e) == status::ok);
+    CHECK(r.step(executed{1}, e) == status::ok);
+    CHECK(r.step(reconfigure{3}, e) == status::ok);
+    CHECK(r.pending_change() == 3 && e.sends.size() == 1);
+    auto learner = e.sends.front().seq;
+    std::array data{command("x")};
+    CHECK(r.step(proposals{data}, e) == status::ok);
+    auto write = e.io.id;
+
+    // The learner has caught up to the original tip. Drain the later write
+    // before starting the exclusive joint entry.
+    CHECK(r.step(message{1, 2, 1, rpc::ack, 1, learner, 1}, e) == status::ok);
+    CHECK(!r.inspect().barrier && r.pending_change() == 3);
+    CHECK(r.step(proposals{data}, e) == status::busy);
+    CHECK(r.step(persisted{write}, e) == status::ok);
+    CHECK(r.inspect().barrier && e.io.batch.size() == 1 && e.io.batch.front().type == kind::joint);
+    CHECK(!r.pending_change());
+    CHECK(r.step(persisted{e.io.id}, e) == status::ok);
+    CHECK(r.inspect().config.next == 3 && r.inspect().commit == 2);
+    CHECK(e.sends.size() == 1 && e.sends.front().index == 2);
+    const auto joint = e.sends.front().seq;
+
+    // A durable joint entry can accept more data while awaiting its quorum.
+    CHECK(r.step(proposals{data}, e) == status::ok);
+    write = e.io.id;
+    CHECK(r.step(message{1, 2, 1, rpc::ack, 1, joint, 3}, e) == status::ok);
+    CHECK(r.inspect().commit == 3 && !r.inspect().barrier);
+    CHECK(r.step(proposals{data}, e) == status::busy);
+    CHECK(r.step(persisted{write}, e) == status::ok);
+    CHECK(r.inspect().barrier && e.io.batch.size() == 1 && e.io.batch.front().type == kind::final);
+    CHECK(r.step(persisted{e.io.id}, e) == status::ok);
+    CHECK(r.inspect().config == configuration{3} && r.inspect().commit == 3);
+    CHECK(r.step(reconfigure{7}, e) == status::busy);
+    CHECK(r.step(proposals{data}, e) == status::ok);
 }
 void out_of_order_persistence() {
     std::array<unsigned, 3> order{0, 1, 2};
@@ -306,8 +437,12 @@ int main() {
     out_of_order_persistence();
     current_term_gate();
     votes_and_conflicts();
+    replace_joint_suffix();
     fences();
     preliminary_votes();
+    leadership_transitions();
+    same_term_leader_contact();
+    membership_admission();
     long_recovery();
     std::cout << "protocol checks passed\n";
 }

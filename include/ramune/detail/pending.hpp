@@ -146,6 +146,7 @@ public:
     explicit pending_requests(std::size_t window) : writes_(window + 1) {}
 
     slot read, change, snapshot;
+    members requested_voters{};
 
     [[nodiscard]] slot& at(log_index index) noexcept {
         assert(index.value);
@@ -202,6 +203,34 @@ public:
         check(change);
         check(snapshot);
         return check(read);
+    }
+
+    void advance(const progress& previous, const progress& current, read_barrier readable,
+                 number read_round) {
+        // Committing the final configuration can remove the leader on this
+        // very step. Resolve the change before abandoning its other requests.
+        if (change.active() && current.term == change.position().term.value &&
+            current.config.voters == requested_voters && !current.config.next &&
+            current.config_index <= current.commit) {
+            change.resolve({current.config_index});
+        }
+        if (snapshot.active() && current.snapshot >= snapshot.position().index.value) {
+            snapshot.finish(status::ok);
+        }
+        if (current.state != role::leader) {
+            if (previous.state == role::leader) {
+                step_down();
+            }
+            return;
+        }
+        for (number k = previous.commit + 1; k <= current.commit; ++k) {
+            at({k}).complete({{current.term}, {k}}, wait_for::committed);
+        }
+        if (readable.round) {
+            read.resolve({readable.index});
+        } else if (read.active() && !read_round) {
+            read.finish(status::unknown);
+        }
     }
 
     void step_down() {

@@ -1,10 +1,14 @@
 #pragma once
 
 #include <cassert>
+#include <limits>
 
 #include <ramune/types.hpp>
 
 namespace ramune::detail {
+
+// Keep headroom for index hints, batch lengths and the next election term.
+inline constexpr number log_limit = std::numeric_limits<number>::max() / 2;
 
 // A write completion refers to its first entry. A follower's delayed ACK
 // belongs to the last entry covered by the incoming RPC.
