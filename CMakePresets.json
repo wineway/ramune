@@ -1,0 +1,24 @@
+{
+  "version": 6,
+  "configurePresets": [
+    {"name":"debug", "generator":"Ninja", "binaryDir":"${sourceDir}/build/${presetName}", "cacheVariables":{"CMAKE_BUILD_TYPE":"Debug"}},
+    {"name":"release", "inherits":"debug", "cacheVariables":{"CMAKE_BUILD_TYPE":"Release", "CMAKE_CXX_FLAGS_RELEASE":"-O3 -g -DNDEBUG", "RAMUNE_BENCHMARKS":"ON"}},
+    {"name":"asan", "inherits":"debug", "cacheVariables":{"RAMUNE_SANITIZE":"ON", "CMAKE_CXX_COMPILER":"clang++-21"}},
+    {"name":"core", "inherits":"debug","cacheVariables":{"RAMUNE_RUNTIME":"OFF","RAMUNE_MAZESOBA":"OFF"}},
+    {"name":"io", "inherits":"release", "cacheVariables":{"RAMUNE_FABRIC":"ON","RAMUNE_SPDK":"ON"}}
+  ],
+  "buildPresets": [
+    {"name":"debug","configurePreset":"debug"},
+    {"name":"release","configurePreset":"release"},
+    {"name":"asan","configurePreset":"asan"},
+    {"name":"core","configurePreset":"core"},
+    {"name":"io","configurePreset":"io"}
+  ],
+  "testPresets": [
+    {"name":"debug","configurePreset":"debug","output":{"outputOnFailure":true}},
+    {"name":"release","configurePreset":"release","output":{"outputOnFailure":true}},
+    {"name":"asan","configurePreset":"asan","output":{"outputOnFailure":true}},
+    {"name":"core","configurePreset":"core","output":{"outputOnFailure":true}},
+    {"name":"io","configurePreset":"io","output":{"outputOnFailure":true}}
+  ]
+}

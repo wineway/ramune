@@ -1,0 +1,301 @@
+#include "support/check.hpp"
+#include "support/cluster.hpp"
+#include <iostream>
+#include <mutex>
+#include <ramune/checkpoint.hpp>
+#include <ramune/shard.hpp>
+
+using namespace ramune;
+namespace {
+struct mailbox {
+    std::mutex mutex;
+    std::deque<simulation::envelope> q;
+};
+struct network {
+    mailbox* boxes;
+    node_id me;
+    bool send(const message& m) {
+        auto& d = boxes[m.to - 1];
+        std::lock_guard lock(d.mutex);
+        d.q.emplace_back(m);
+        return true;
+    }
+    void stop() {}
+    bool idle() const { return true; }
+    bool poll(std::size_t budget, auto receive) {
+        auto& b = boxes[me - 1];
+        bool busy = false;
+        while (budget--) {
+            std::unique_lock lock(b.mutex);
+            if (b.q.empty())
+                break;
+            auto packet = std::move(b.q.front());
+            b.q.pop_front();
+            lock.unlock();
+            receive(packet.get());
+            busy = true;
+        }
+        return busy;
+    }
+};
+struct counter {
+    number sum{};
+    void apply(number, entries items, std::span<output> replies) {
+        for (std::size_t i = 0; i < items.size(); ++i) {
+            sum += items[i].value.size;
+            replies[i] = output(items[i].value.view());
+        }
+    }
+    std::vector<std::byte> save() const {
+        std::vector<std::byte> data(sizeof(sum));
+        std::memcpy(data.data(), &sum, sizeof(sum));
+        return data;
+    }
+    bool validate(bytes b) const { return b.size() == sizeof(sum); }
+    bool restore(bytes b) {
+        if (!validate(b))
+            return false;
+        std::memcpy(&sum, b.data(), sizeof(sum));
+        return true;
+    }
+};
+struct fake_time {
+    number* value;
+    number operator()() const { return *value; }
+};
+struct owner {
+    network net;
+    options opts;
+    memory_storage disk;
+    counter app;
+    number time = 10;
+    group<network, memory_storage, counter, fake_time> g;
+    options second;
+    memory_storage d2;
+    counter m2;
+    group<network, memory_storage, counter, fake_time> g2;
+    shard<network> loop;
+    owner(mailbox* boxes, node_id self)
+        : net{boxes, self}, opts{.self = self, .capacity = 128, .window = 64}, disk(opts),
+          g(opts, net, disk, app, {&time}, {.seed = self}),
+          second{.group = 2, .self = self, .capacity = 64, .window = 32}, d2(second),
+          g2(second, net, d2, m2, {&time}, {.seed = self}), loop(net, 16, 1, 4) {
+        loop.add(g);
+        loop.add(g2);
+    }
+    rt::poll_result poll(rt::poll_phase phase) noexcept { return loop.poll(phase); }
+};
+void checkpoint_pressure() {
+    mailbox box;
+    network net{&box, 1};
+    number time = 1;
+    options o{.initial = 1, .capacity = 14, .window = 8, .batch = 3, .apply_budget = 2};
+    memory_storage store(o);
+    counter app;
+    group g(o, net, store, app, fake_time{&time}, timing{.seed = 1});
+    CHECK(g.campaign() == status::ok);
+    g.poll();
+    number expected = 0;
+    for (unsigned iteration = 0; iteration < 120; ++iteration) {
+        std::array batch{command("abc"), command("def"), command("ghi")};
+        CHECK(g.propose_batch(batch) == status::ok);
+        g.poll();
+        g.poll();
+        expected += 9;
+        CHECK(app.sum == expected);
+        checkpoint_job job(g.protocol());
+        auto other = o;
+        other.self = 2;
+        core foreign(other, store.opened());
+        try {
+            (void)job.copy(foreign, 1);
+            CHECK(false);
+        } catch (const std::logic_error&) {
+        }
+        while (!job.copy(g.protocol(), 2)) {
+        }
+        counter shadow;
+        auto prepared = std::move(job).build(shadow);
+        CHECK(shadow.sum == expected && !prepared.matches(foreign));
+        auto outstanding = g.propose(command("q"));
+        if (iteration % 4 == 0) {
+            auto timeout = g.checkpoint(prepared, time + 1);
+            time += 2;
+            g.poll();
+            CHECK(timeout.get().code == status::unknown);
+        }
+        auto publication = g.checkpoint(prepared);
+        CHECK(g.propose_batch(batch) == status::busy);
+        CHECK(g.propose(command("busy")).get().code == status::busy);
+        g.poll();
+        g.poll();
+        CHECK(publication.get().code == status::ok);
+        CHECK(outstanding.get().value == output("q"));
+        ++expected;
+        CHECK(app.sum == expected && g.inspect().snapshot == prepared->index);
+        CHECK(g.checkpoint(prepared).get().code == status::invalid);
+    }
+    g.close().get();
+    ++o.incarnation;
+    counter restored;
+    group again(o, net, store, restored, fake_time{&time}, timing{.seed = 1});
+    CHECK(restored.sum == expected - 1);
+    CHECK(again.campaign() == status::ok);
+    again.poll();
+    CHECK(restored.sum == expected);
+    again.close().get();
+}
+struct faulty_transport {
+    bool broken{}, stopped{};
+    bool send(const message&) {
+        if (broken)
+            throw std::runtime_error("simulated transport error");
+        return true;
+    }
+    bool poll(std::size_t, auto) { throw std::runtime_error("simulated poll failure"); }
+    bool idle() const noexcept { return stopped; }
+    void stop() noexcept { stopped = true; }
+};
+void adapter_failure() {
+    options o{.capacity = 16, .window = 8, .batch = 4};
+    faulty_transport net;
+    memory_storage store(o);
+    counter app;
+    group g(o, net, store, app);
+    CHECK(g.campaign() == status::ok);
+    g.poll();
+    CHECK(g.receive({1, 2, 1, rpc::voted, 1}) == status::ok);
+    g.poll();
+    net.broken = true;
+    auto pending = g.propose(command("x"));
+    CHECK(pending.get().code == status::unknown);
+    CHECK(g.inspect().state == role::failed);
+    CHECK(g.propose(command("x")).get().code == status::failed);
+    auto closed = g.close();
+    g.poll();
+    closed.get();
+    CHECK(g.drained());
+    shard owner(net);
+    owner.add(g);
+    CHECK(owner.poll(rt::poll_phase::running) == rt::poll_result::busy);
+    CHECK(owner.failed());
+    CHECK(owner.poll(rt::poll_phase::draining) == rt::poll_result::drained);
+}
+void removed_server_timeout() {
+    mailbox boxes[4];
+    std::array<std::unique_ptr<owner>, 4> nodes;
+    for (node_id i = 1; i <= 4; ++i)
+        nodes[i - 1] = std::make_unique<owner>(boxes, i);
+    auto drive = [&](unsigned ticks, members stopped) {
+        for (unsigned t = 0; t < ticks; ++t) {
+            for (auto& n : nodes)
+                n->time += 10000;
+            for (unsigned step = 0; step < 20; ++step) {
+                for (auto& n : nodes) {
+                    auto id = n->net.me;
+                    n->net.poll(256, [&](const message& m) {
+                        if (!((bit(m.from) | bit(id)) & stopped))
+                            n->g.receive(m);
+                    });
+                    if (!(bit(id) & stopped))
+                        n->g.poll();
+                }
+            }
+        }
+    };
+    auto& a = nodes[0]->g;
+    CHECK(a.campaign() == status::ok);
+    drive(5, 0);
+    CHECK(a.inspect().commit == 1);
+    // Node 3 goes away before either membership entry and still believes
+    // that it can campaign under the old configuration after reconnect.
+    auto change = a.reconfigure(11);
+    drive(20, bit(3));
+    CHECK(a.inspect().config == configuration{11});
+    CHECK(change.get().code == status::ok);
+    CHECK(nodes[2]->g.inspect().config == configuration{7});
+    drive(230, 0);
+    CHECK(a.inspect().state == role::leader && a.inspect().term == 1);
+    CHECK(nodes[2]->g.inspect().term == 1 && nodes[2]->g.protocol().pre_electing());
+    // Stopping heartbeats permits the two remaining voters to campaign.
+    drive(250, bit(1));
+    auto& winner = nodes[1]->g.inspect().state == role::leader ? nodes[1]->g : nodes[3]->g;
+    CHECK(winner.inspect().state == role::leader && winner.inspect().term > 1);
+    auto result = winner.propose(command("q"));
+    drive(15, bit(1));
+    CHECK(result.get().value == output("q"));
+    for (auto& n : nodes)
+        n->g.stop();
+}
+rt::task<void> run(owner& o, rt::scheduler& sched) {
+    CHECK(rt::this_shard::id() == 0);
+    CHECK(o.g.campaign() == status::ok);
+    CHECK(o.g2.campaign() == status::ok);
+    while (o.g.inspect().commit < 1 || o.g2.inspect().commit < 1)
+        co_await rt::this_shard::yield();
+    auto committed = co_await o.g.propose(command("abc"), wait_for::committed);
+    CHECK(committed.code == status::ok && committed.index == 2);
+    auto applied = co_await o.g.propose(command("x"));
+    CHECK(applied.code == status::ok && applied.index == 3 && applied.value == output("x"));
+    auto other = co_await o.g2.propose(command("hello"));
+    CHECK(other.code == status::ok && o.m2.sum == 5);
+    auto read = co_await o.g.read_index();
+    CHECK(read.code == status::ok && read.index == 3 && o.app.sum == 4);
+    while (o.g.inspect().durable < 3)
+        co_await rt::this_shard::yield();
+    checkpoint_job job(o.g.protocol());
+    while (!job.copy(o.g.protocol(), 1))
+        co_await rt::this_shard::yield();
+    auto base = co_await std::move(job).offload(sched, 2, [] { return counter{}; });
+    CHECK(base->index == 3 && base->data == o.app.save());
+    auto done = co_await o.g.checkpoint(base);
+    CHECK(done.code == status::ok && o.g.inspect().snapshot == 3);
+    std::array data{command("123"), command("456")};
+    int count = 0;
+    completion cb{&count, [](void* ctx, const result& r) noexcept {
+                      if (r.code == status::ok)
+                          ++*static_cast<int*>(ctx);
+                  }};
+    std::array callbacks{cb, cb};
+    CHECK(o.g.propose_batch(data, callbacks) == status::ok);
+    while (count < 2)
+        co_await rt::this_shard::yield();
+    CHECK(o.app.sum == 10);
+    auto detached = o.g.propose(command("q"));
+    CHECK(o.g.cancel(6));
+    CHECK((co_await std::move(detached)).code == status::unknown);
+    auto canceled = o.g.propose(command("z"), wait_for::applied, o.time + 1);
+    o.time += 2;
+    auto timeout = co_await std::move(canceled);
+    CHECK(timeout.code == status::unknown);
+    while (o.g.inspect().applied < 7)
+        co_await rt::this_shard::yield();
+    CHECK(o.app.sum == 12);
+    auto outstanding = o.g.propose(command("pending"));
+    auto closed = o.g.close();
+    CHECK((co_await std::move(outstanding)).code == status::unknown);
+    co_await std::move(closed);
+    CHECK(o.g.drained());
+    CHECK((co_await o.g.propose(command("closed"))).code == status::closed);
+    co_return;
+}
+} // namespace
+int main() {
+    removed_server_timeout();
+    checkpoint_pressure();
+    adapter_failure();
+    mailbox boxes[3];
+    owner* instances[3]{};
+    rt::scheduler_options opts;
+    opts.make_pollers = [&](std::size_t i) {
+        auto ctx = std::make_unique<owner>(boxes, static_cast<node_id>(i + 1));
+        instances[i] = ctx.get();
+        std::vector<rt::poller> pollers;
+        pollers.push_back(make_poller(std::move(ctx)));
+        return pollers;
+    };
+    rt::scheduler scheduler(3, opts);
+    scheduler.submit(0, run(*instances[0], scheduler)).get();
+    scheduler.shutdown();
+    std::cout << "two groups on three okonomiyaki shards passed\n";
+}
