@@ -1,10 +1,11 @@
 #include "support/check.hpp"
 #include <iostream>
-#include <ramune/mazesoba.hpp>
+#include <ramune/adapters/mazesoba.hpp>
 #include <ramune/services.hpp>
 #include <random>
 #ifdef RAMUNE_RUNTIME_TEST
 #include <ramune/checkpoint.hpp>
+#include <ramune/group.hpp>
 #endif
 
 namespace {
@@ -13,13 +14,13 @@ template <class Book>
 void differential() {
     using limit = typename Book::limit_order;
     using fill = typename Book::trade;
-    using event = std::pair<number, fill>;
+    using event = std::pair<log_index, fill>;
     using adapter = book_machine<Book>;
-    static_assert(StateMachine<adapter>);
+    static_assert(state_machine<adapter>);
     const typename Book::config config{.max_orders = 256, .dense_start = {90}, .dense_width = 24};
     Book reference(config);
     std::vector<event> actual, expected;
-    auto record = [&](number index, const fill& f) noexcept {
+    auto record = [&](log_index index, const fill& f) noexcept {
         actual.emplace_back(index, f);
     };
     book_machine<Book, decltype(record)> machine(config, record);
@@ -43,8 +44,9 @@ void differential() {
             auto encoded = adapter::encode(item);
             CHECK(adapter::decode(encoded) == item);
             commands.push_back({1, kind::data, {}, encoded});
-            ref.push_back(reference.apply(
-                item, [&](const fill& f) noexcept { expected.emplace_back(next + j, f); }));
+            ref.push_back(reference.apply(item, [&](const fill& f) noexcept {
+                expected.emplace_back(log_index{next + j}, f);
+            }));
         }
         machine.apply(next, commands, replies);
         for (std::size_t j = 0; j < n; ++j)
@@ -136,7 +138,7 @@ void integration() {
     adapter restarted({.max_orders = 500});
     group g2(o, net, store, restarted);
     CHECK(restarted.save() == shadow.save());
-    g2.campaign();
+    CHECK(g2.campaign() == status::ok);
     g2.poll();
     CHECK(app.save() == restarted.save());
 }

@@ -22,7 +22,8 @@ def read(path):
         record = json.loads(line)
         if record["accepted"] + record["rejected"] != record["offered"]:
             raise ValueError(f"{path} line {i} has inconsistent request counts")
-        for metric in ("submit_to_apply_ns", "arrival_to_apply_ns", "queue_ns"):
+        end = "apply" if record.get("api", "direct") == "direct" else "result"
+        for metric in (f"submit_to_{end}_ns", f"arrival_to_{end}_ns", "queue_ns"):
             values = [record[metric][p] for p in ("p50", "p99", "p999", "p9999", "max")]
             if values != sorted(values) or values[0] < 0:
                 raise ValueError(f"{path} line {i} has invalid {metric} percentiles")
@@ -37,7 +38,7 @@ def main():
     if not rows:
         parser.error("no samples")
     fields = dict.fromkeys(key for row in rows for key in row)
-    first = [key for key in ("case", "run", "label") if key in fields]
+    first = [key for key in ("case", "run", "label", "api") if key in fields]
     writer = csv.DictWriter(sys.stdout, first + [k for k in fields if k not in first],
                             lineterminator="\n")
     writer.writeheader()

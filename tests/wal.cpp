@@ -1,8 +1,8 @@
 #include "support/check.hpp"
 #include <deque>
 #include <iostream>
-#include <ramune/journal.hpp>
 #include <ramune/services.hpp>
+#include <ramune/storage/journal.hpp>
 #include <unistd.h>
 
 namespace {
@@ -45,7 +45,7 @@ struct device {
         return block_completion{r.tag, !fail};
     }
 };
-static_assert(BlockDevice<device> && Storage<journal<device>>);
+static_assert(block_device<device> && log_storage<journal<device>>);
 const options opts{.capacity = 32, .window = 12, .batch = 8, .snapshot_limit = 16384};
 using wal = journal<device>;
 template <class Store>

@@ -1,65 +1,86 @@
-// Three okonomiyaki shards, one replica per shard. Transport and storage
-// are both volatile. Run the same application on a durable journal in a
-// deployment where acknowledged commands must survive a restart.
+// Three okonomiyaki shards, one replica per shard. Both backends are volatile.
+#include <array>
+#include <chrono>
 #include <iostream>
-#include <ramune/loopback.hpp>
-#include <ramune/mazesoba.hpp>
+#include <memory>
+#include <stdexcept>
+#include <vector>
+
+#include <ramune/adapters/mazesoba.hpp>
 #include <ramune/shard.hpp>
+#include <ramune/storage/memory.hpp>
+#include <ramune/transport/loopback.hpp>
 
 namespace {
-using namespace ramune;
+namespace rt = okonomiyaki::runtime;
+using namespace std::chrono_literals;
 using book = mazesoba::order_book<2, 3>;
-using machine = book_machine<book>;
-using link_type = loopback_transport<3>;
+using machine = ramune::book_machine<book>;
+using transport = ramune::loopback_transport<3>;
+using clock_type = std::chrono::steady_clock;
 
 struct replica {
-    link_type net;
-    memory_storage disk;
+    transport net;
+    ramune::memory_storage disk;
     machine app;
-    group<link_type, memory_storage, machine> raft;
-    shard<link_type> owner;
+    ramune::group<transport, ramune::memory_storage, machine> orders;
+    ramune::shard<transport> owner;
 
-    replica(options o, loopback_bus<3>& bus)
-        : net(bus, o.self), disk(o), app({.max_orders = 1024}), raft(o, net, disk, app),
-          owner(net) {
-        owner.add(raft);
+    replica(ramune::options options, ramune::loopback_bus<3>& bus)
+        : net(bus, options.self), disk(options), app({.max_orders = 1024}),
+          orders(options, net, disk, app), owner(net) {
+        owner.add(orders);
     }
+
     rt::poll_result poll(rt::poll_phase phase) noexcept { return owner.poll(phase); }
 
-    rt::task<number> match() {
-        const number deadline = monotonic_clock{}() + 3'000'000;
-        if (raft.campaign() != status::ok)
+    rt::task<ramune::log_index> match() {
+        const auto until = clock_type::now() + 3s;
+        if (orders.campaign() != ramune::status::ok) {
             throw std::runtime_error("election failed");
-        while (!raft.inspect().applied) {
-            if (monotonic_clock{}() >= deadline)
+        }
+        while (!orders.inspect().applied) {
+            if (clock_type::now() >= until) {
                 throw std::runtime_error("no committed leader entry");
+            }
             co_await rt::this_shard::yield();
         }
+
         using enum mazesoba::side;
-        auto offer = machine::encode(book::limit_order{{1}, sell, {1234}, {1000}});
-        auto bid = machine::encode(book::limit_order{{2}, buy, {1234}, {600}});
-        auto a = co_await raft.propose(offer, wait_for::applied, deadline);
-        auto b = co_await raft.propose(bid, wait_for::applied, deadline);
-        if (a.code != status::ok || b.code != status::ok ||
-            machine::decode_result(a.value).remaining.value != 1000 ||
-            machine::decode_result(b.value).filled.value != 600)
-            throw std::runtime_error("unexpected application result");
-        auto barrier = co_await raft.read_index(deadline);
-        if (barrier.code != status::ok || barrier.index < b.index)
+        const book::limit_order offer{{1}, sell, {1234}, {1000}};
+        const book::limit_order bid{{2}, buy, {1234}, {600}};
+        const auto first = co_await orders.apply(offer, until);
+        if (!first.result || first.result->code != mazesoba::status::accepted ||
+            first.result->remaining.value != 1000) {
+            throw std::runtime_error("offer failed");
+        }
+
+        const auto second = co_await orders.apply(bid, until);
+        if (!second.result || second.result->code != mazesoba::status::accepted ||
+            second.result->filled.value != 600) {
+            throw std::runtime_error("bid failed");
+        }
+
+        const auto barrier = co_await orders.read_index(until);
+        if (barrier.code != ramune::status::ok ||
+            barrier.position().index < second.position.index) {
             throw std::runtime_error("read confirmation failed");
-        number remaining = 0;
-        app.book().visit_orders([&](const auto& order) { remaining += order.amount.value; });
-        if (remaining != 400)
+        }
+        const auto resting = app.book().find(offer.id);
+        if (!resting || resting->amount.value != 400) {
             throw std::runtime_error("book mismatch");
-        std::cout << "matched 600, remaining " << remaining << ", ReadIndex " << barrier.index
-                  << '\n';
-        co_return barrier.index;
+        }
+        std::cout << "matched " << second.result->filled.value << ", remaining "
+                  << resting->amount.value << ", ReadIndex " << barrier.index << '\n';
+        co_return barrier.position().index;
     }
-    rt::task<std::vector<std::byte>> state_after(number index) {
-        const auto deadline = monotonic_clock{}() + 3'000'000;
-        while (raft.inspect().applied < index) {
-            if (monotonic_clock{}() >= deadline)
+
+    rt::task<std::vector<std::byte>> state_after(ramune::log_index index) {
+        const auto until = clock_type::now() + 3s;
+        while (orders.inspect().applied < index.value) {
+            if (clock_type::now() >= until) {
                 throw std::runtime_error("replica did not catch up");
+            }
             co_await rt::this_shard::yield();
         }
         co_return app.save();
@@ -68,29 +89,37 @@ struct replica {
 } // namespace
 
 int main() try {
-    options opts{.capacity = 256, .window = 64};
-    loopback_bus<3> bus(opts);
+    ramune::options options{.capacity = 256, .window = 64};
+    ramune::loopback_bus<3> bus(options);
     std::array<replica*, 3> replicas{};
     rt::scheduler_options config;
     config.make_pollers = [&](std::size_t i) {
-        auto local = opts;
-        local.self = static_cast<node_id>(i + 1);
-        auto r = std::make_unique<replica>(local, bus);
-        replicas[i] = r.get();
+        auto local = options;
+        local.self = static_cast<ramune::node_id>(i + 1);
+        auto member = std::make_unique<replica>(local, bus);
+        replicas[i] = member.get();
         std::vector<rt::poller> pollers;
-        pollers.push_back(make_poller(std::move(r)));
+        pollers.push_back(ramune::make_poller(std::move(member)));
         return pollers;
     };
     rt::scheduler runtime(3, config);
-    auto index = runtime.submit(0, replicas[0]->match()).get();
-    auto first = runtime.submit(0, replicas[0]->state_after(index)).get();
-    for (std::size_t i = 1; i < replicas.size(); ++i)
-        if (runtime.submit(i, replicas[i]->state_after(index)).get() != first)
+    const auto index = runtime.submit(0, [leader = replicas[0]] { return leader->match(); }).get();
+    auto snapshot = [&](std::size_t i) {
+        return runtime
+            .submit(i, [member = replicas[i], index] { return member->state_after(index); })
+            .get();
+    };
+    const auto first = snapshot(0);
+    for (std::size_t i = 1; i < replicas.size(); ++i) {
+        if (snapshot(i) != first) {
             throw std::runtime_error("replicas disagree");
+        }
+    }
     runtime.shutdown();
     std::cout << "three matching order books\n";
     return 0;
 } catch (const std::exception& error) {
+
     std::cerr << error.what() << '\n';
     return 1;
 }

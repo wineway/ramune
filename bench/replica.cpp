@@ -4,10 +4,10 @@
 #include "workload.hpp"
 #include <atomic>
 #include <ramune/codec.hpp>
-#include <ramune/fabric.hpp>
-#include <ramune/journal.hpp>
-#include <ramune/nvme.hpp>
 #include <ramune/shard.hpp>
+#include <ramune/storage/journal.hpp>
+#include <ramune/storage/nvme.hpp>
+#include <ramune/transport/fabric.hpp>
 #include <sched.h>
 #include <spdk/env.h>
 #include <spdk/nvme.h>
@@ -92,14 +92,16 @@ struct replica {
     shard<fabric_transport> loop;
     std::unique_ptr<load> driver;
     bool started{}, done{}, measuring{};
-    number max_lag{}, next_admin{}, expected{};
+    number max_lag{}, expected{};
+    deadline next_admin{};
     group_stats baseline{};
     replica(const settings& conf, attach& dev, bool recovering, control& shared)
         : cfg(conf), device(dev), verify(recovering), signals(shared),
           network(cfg.fabric(cfg.group.self)), nvme(dev.ns, dev.first, dev.count, cfg.nvme_depth),
           disk(nvme, cfg.group, verify ? open_mode::recover : open_mode::create),
           app(make_machine<App>(cfg)), g(cfg.group, network, disk, app, {},
-                                         timing{cfg.heartbeat_us, 120'000'000, cfg.group.self}),
+                                         timing{std::chrono::microseconds{cfg.heartbeat_us},
+                                                std::chrono::seconds{120}, cfg.group.self}),
           loop(network, cfg.network_budget, 1, cfg.disk_budget) {
         // Deterministic initial application state. A restart rebuilds this
         // same genesis on each replica before the committed WAL is replayed.
@@ -141,7 +143,7 @@ struct replica {
     void tick() {
         auto clock = monotonic_clock{}();
         if (clock >= next_admin) {
-            next_admin = clock + 10000;
+            next_admin = clock + std::chrono::milliseconds{10};
             if (spdk_nvme_ctrlr_process_admin_completions(device.ctrl) < 0)
                 throw std::runtime_error("controller failure");
         }
@@ -180,6 +182,8 @@ struct replica {
         }
     }
     rt::poll_result poll(rt::poll_phase phase) noexcept {
+        if (driver && phase == rt::poll_phase::draining)
+            driver->stopping = true;
         auto result = loop.poll(phase);
         if (phase != rt::poll_phase::draining && !signals.failed.load()) {
             try {
@@ -215,7 +219,8 @@ void run(const settings& cfg, attach& dev, bool recovering) {
         return pollers;
     };
     rt::scheduler runtime(1, sched);
-    std::cout << "address " << runtime.submit(0, owner->address()).get() << std::endl;
+    std::cout << "address " << runtime.submit(0, [owner] { return owner->address(); }).get()
+              << std::endl;
     members peers = bit(cfg.group.self);
     for (unsigned i = 0; i < 2; ++i) {
         unsigned peer;
@@ -224,25 +229,40 @@ void run(const settings& cfg, attach& dev, bool recovering) {
             (peers & bit(static_cast<node_id>(peer))))
             throw std::invalid_argument("expected two distinct peer addresses");
         peers |= bit(static_cast<node_id>(peer));
-        runtime.submit(0, owner->peer(static_cast<node_id>(peer), harness::from_hex(hex))).get();
+        runtime
+            .submit(0, [owner, id = static_cast<node_id>(peer),
+                        address = harness::from_hex(
+                            hex)]() mutable { return owner->peer(id, std::move(address)); })
+            .get();
     }
     std::cout << "ready" << std::endl;
     std::string command;
     if (!(std::cin >> command) || command != "go")
         throw std::runtime_error("expected go");
-    runtime.submit(0, owner->begin()).get();
+    std::optional<rt::future<void>> caller;
+    if (!recovering && cfg.group.self == 1 && cfg.api != "direct")
+        caller.emplace(runtime.submit(0, [owner] { return owner->driver->requests(owner->g); }));
+    runtime.submit(0, [owner] { return owner->begin(); }).get();
     auto timeout = now() + 120'000'000'000ull +
                    (cfg.rate ? (cfg.samples + cfg.warmup) * 1'000'000'000 / cfg.rate : 0);
-    while (!flags.complete.load() && !flags.failed.load() && now() < timeout)
+    while (!flags.complete.load() && !flags.failed.load() && now() < timeout) {
+        if (caller && caller->is_ready()) {
+            caller->get();
+            caller.reset();
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
     if (flags.failed.load())
         std::rethrow_exception(flags.error);
     if (!flags.complete.load())
         throw std::runtime_error("timed out");
-    auto result = runtime.submit(0, owner->collect()).get();
+    if (caller)
+        caller->get();
+    auto result = runtime.submit(0, [owner] { return owner->collect(); }).get();
     if (result.samples)
         result.samples->report(result.drops, result.remote, result.max_lag);
-    std::cout << "checksum " << runtime.submit(0, owner->checksum()).get() << std::endl;
+    std::cout << "checksum " << runtime.submit(0, [owner] { return owner->checksum(); }).get()
+              << std::endl;
     if (!(std::cin >> command) || command != "quit")
         throw std::runtime_error("expected quit");
     runtime.shutdown();

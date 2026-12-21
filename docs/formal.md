@@ -48,9 +48,16 @@ A voter that acknowledged a durable prefix and later votes in a higher term must
 | [Retention](../formal/Retention.tla) | A single voter's persistence, conflict replacement, and voting steps establish the media condition. Combining it with leader completeness yields retention across crashes. | Hard-state and replacement barriers |
 | [PowerLoss](../formal/PowerLoss.tla) | For each direct commit, the proof tracks all acknowledging replicas. They can acknowledge at different times, and the leader can be outside the quorum. After a successful reply, every signer retains the same prefix even if no new leader is elected. | Local persistence, remote ACKs, conflict replacement, and snapshot installation |
 | [DiskProof](../formal/DiskProof.tla), [PublicationProof](../formal/PublicationProof.tla) | Contiguous completion, isolation of callbacks from older generations, checkpoint bounds, switching between two roots, and selecting the published image after power loss | `persisted`, `journal::open`, `journal::stage` |
+| [PendingProof](../formal/PendingProof.tla) | Each live batch signals at most once, after its last reply. Detaching a scope releases its remaining registrations while preserving unrelated slots. | [pending_requests](../include/ramune/detail/pending.hpp) |
 | [PrefixSafety](../formal/PrefixSafety.tla) | Supplementary proof for one term and position in a fixed voter set | Intersection of durable acknowledgments and votes |
 
-The verification run discharged **1,420 proof obligations across 16 modules**. `Safety` combines the protocol history, power-loss retention, read, and state machine theorems. The script checks local device, round, and pipeline proofs separately. A mechanical refinement from every possible C++ execution, including thread scheduling, serialization, and hardware behavior, to these assumptions remains open. The proofs exclude liveness under unbounded failures, real-time bounds, exactly-once delivery, and application business rules.
+The verification run discharged **1,526 proof obligations across 17 modules**. `Safety` combines the protocol history, power-loss retention, read, and state machine theorems. The script checks local device, round, and pipeline proofs separately. A mechanical refinement from every possible C++ execution, including thread scheduling, serialization, and hardware behavior, to these assumptions remains open. The proofs exclude liveness under unbounded failures, real-time bounds, exactly-once delivery, and application business rules.
+
+### Request lifetime assumptions
+
+[Pending](../formal/Pending.tla) projects the request ring onto one finite, nonempty batch with distinct slot numbers. It treats application, cancellation, expiration, leadership loss and shutdown as competing resolutions of a term/index pair. Other operations can reuse free slots before the waiting task runs. `Resolve` removes a matching registration before signaling. `Detach` models exceptional unwinding and `Consume` models returning from a completed wait.
+
+The proof assumes serialized access by one owner and authentic, unique keys. It establishes the abstract registration and wakeup invariants. The [C++ tests](../tests/requests.cpp) separately exercise object lifetimes, early failure, partial timeout, decoder exceptions, slot reuse and shutdown with an actual suspended task. The proof excludes memory management, scheduler implementation, and progress of a queued continuation.
 
 ### Power-loss assumptions
 
@@ -75,7 +82,8 @@ The table gives the number of distinct states in one complete exploration of eac
 | RemovedAuthor | Only the removed member holds the final configuration. Reelection, reads, and application are enabled. | 1,237 |
 | [Disk](../formal/Disk.tla) | 4 records, 3 generations, arbitrary media completion order, and stale callbacks | 8,706 |
 | [Publication](../formal/Publication.tla) | 2 roots, 2 banks, maximum sequence number 6, maximum snapshot index 3 | 1,766 |
-| Total | 9 configurations | 2,875,059 |
+| [Pending](../formal/Pending.tla) | 2 terms, 7 positions, and a batch of 3 crossing a four-slot ring boundary | 1,655 |
+| Total | 10 configurations | 2,876,714 |
 
 The models permit stuttering and disable deadlock checking. Bounded safety checks cannot establish liveness at every scale. `Publication` assumes atomic publication of a single-block root, complete image generations, and isolated storage banks.
 

@@ -2,7 +2,7 @@
 #include <limits>
 #include <optional>
 #include <ramune/codec.hpp>
-#include <ramune/fabric.hpp>
+#include <ramune/transport/fabric.hpp>
 #include <rdma/fabric.h>
 #include <rdma/fi_cm.h>
 #include <rdma/fi_domain.h>

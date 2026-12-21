@@ -1,10 +1,10 @@
 #include "support/check.hpp"
 #include <iostream>
-#include <ramune/fabric.hpp>
 #include <ramune/services.hpp>
+#include <ramune/transport/fabric.hpp>
 
 using namespace ramune;
-static_assert(Transport<fabric_transport>);
+static_assert(message_transport<fabric_transport>);
 
 void exchange_packets(bool inject) {
     fabric_options opts;
@@ -28,7 +28,7 @@ void exchange_packets(bool inject) {
     b.connect(1, a.address());
     auto start = monotonic_clock{}();
     auto watchdog = [start] {
-        CHECK(monotonic_clock{}() - start < 6'000'000);
+        CHECK(monotonic_clock{}() - start < std::chrono::seconds{6});
     };
     entry item{3, kind::data, {}, command("payload")};
     message append{42, 1, 2, rpc::append, 3, 9, 3, 1, 2, {&item, 1}};

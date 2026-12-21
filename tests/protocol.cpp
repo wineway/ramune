@@ -32,7 +32,12 @@ void sequencing() {
     CHECK(e.apply.first == 2 && e.apply.last() == 4);
     CHECK(r.step(read_request{}, e) == status::ok);
     CHECK(!e.readable.round);
+    CHECK(!e.apply.first);
+    const auto pending = r.pending_application();
+    CHECK(pending.first == 2 && pending.last() == 4);
+    CHECK(pending.batch.front().value == pair[0] && pending.batch.back().value == single[0]);
     r.step(executed{4}, e);
+    CHECK(!r.pending_application().first);
     CHECK(e.readable.round && e.readable.index == 4);
     for (int pass = 0; pass < 32; ++pass) {
         auto base = std::make_shared<snapshot>();
@@ -55,6 +60,31 @@ void sequencing() {
     CHECK(r.step(persisted{e.io.id, false}, e) == status::failed);
     CHECK(r.step(pulse{}, e) == status::failed);
 }
+void deferred_application() {
+    core r({.initial = 1, .capacity = 16, .window = 8, .batch = 4});
+    effects e;
+    CHECK(r.step(campaign{}, e) == status::ok);
+    CHECK(r.step(persisted{e.io.id}, e) == status::ok);
+    CHECK(r.step(persisted{e.io.id}, e) == status::ok);
+    CHECK(e.apply.first == 1 && e.apply.last() == 1);
+
+    // Commit two more entries before the owner runs the state machine.
+    // Reborrowing the previous dispatch must keep its original endpoint.
+    std::array commands{command("a"), command("b")};
+    CHECK(r.step(proposals{commands}, e) == status::ok);
+    CHECK(r.step(persisted{e.io.id}, e) == status::ok);
+    CHECK(r.inspect().commit == 3 && r.inspect().applied == 0);
+    CHECK(!e.apply.first && r.pending_application().last() == 1);
+    CHECK(r.step(executed{3}, e) == status::invalid);
+    CHECK(r.pending_application().batch.front().type == kind::noop);
+    CHECK(r.step(executed{1}, e) == status::ok);
+    const auto data = r.pending_application();
+    CHECK(data.first == 2 && data.last() == 3);
+    CHECK(data.batch[0].value == commands[0] && data.batch[1].value == commands[1]);
+    CHECK(r.step(executed{data.last()}, e) == status::ok);
+    CHECK(r.pending_application().last() == 0 && r.idle());
+}
+
 void variable_length_wraparound() {
     options opts{.initial = 1, .capacity = 11, .window = 8, .batch = 4};
     core r(opts);
@@ -87,7 +117,11 @@ void variable_length_wraparound() {
         CHECK(r.step(persisted{e.io.id}, e) == status::ok);
         CHECK(e.apply.first == index);
         check(e.apply.batch);
-        CHECK(r.step(executed{e.apply.last()}, e) == status::ok);
+        CHECK(r.step(pump{}, e) == status::ok);
+        const auto pending = r.pending_application();
+        CHECK(pending.first == index);
+        check(pending.batch);
+        CHECK(r.step(executed{pending.last()}, e) == status::ok);
         check(r.view(index, payloads.size()));
         std::ranges::rotate(payloads, payloads.begin() + 1);
     }
@@ -267,6 +301,7 @@ void fences() {
 } // namespace
 int main() {
     sequencing();
+    deferred_application();
     variable_length_wraparound();
     out_of_order_persistence();
     current_term_gate();

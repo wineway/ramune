@@ -4,9 +4,9 @@
 #include <cstdlib>
 #include <iostream>
 #include <new>
+#include <ramune/adapters/mazesoba.hpp>
 #include <ramune/group.hpp>
-#include <ramune/loopback.hpp>
-#include <ramune/mazesoba.hpp>
+#include <ramune/transport/loopback.hpp>
 
 namespace {
 thread_local bool measuring;
@@ -68,7 +68,7 @@ using book = mazesoba::order_book<2, 3>;
 using engine = book_machine<book>;
 struct tick {
     number* time;
-    number operator()() const noexcept { return *time; }
+    deadline operator()() const noexcept { return deadline{std::chrono::microseconds{*time}}; }
 };
 struct site {
     options opts;
@@ -83,7 +83,7 @@ struct site {
     site(bus& b, options cfg, node_id id, number& clock)
         : opts(local(cfg, id)), net(b, id), disk(opts), app({.max_orders = 128}),
           instance(opts, net, disk, app, tick{&clock},
-                   timing{.heartbeat_us = 4, .election_us = 500, .seed = id}) {}
+                   timing{std::chrono::microseconds{4}, std::chrono::microseconds{500}, id}) {}
 };
 } // namespace
 int main() {
@@ -102,29 +102,35 @@ int main() {
     for (int i = 0; i < 30; ++i)
         pump_all();
     CHECK(first.instance.inspect().applied == 1);
-    number count = 0;
+    struct counter {
+        number count{};
+        void operator()(const result& r) noexcept {
+            if (r.code == status::ok && r.value.size)
+                ++count;
+        }
+    };
     std::array<command, 9> batch;
-    std::array<completion, 9> callbacks;
+    std::array<counter, 9> sinks{};
     for (unsigned i = 0; i < batch.size(); ++i) {
         batch[i] =
             engine::encode(book::limit_order{{i + 1},
                                              i == 8 ? mazesoba::side::buy : mazesoba::side::sell,
                                              {1000 + std::min(i, 7u)},
                                              {i == 8 ? 8u : 1u}});
-        callbacks[i] = {&count, [](void* context, const result& r) noexcept {
-                            if (r.code == status::ok && r.value.size)
-                                ++*static_cast<number*>(context);
-                        }};
     }
     measuring = true;
     for (int i = 0; i < 512; ++i) {
-        CHECK(first.instance.propose_batch(batch, callbacks) == status::ok);
+        CHECK(first.instance.propose_batch(batch, std::span{sinks}) == status::ok);
         pump_all();
     }
     for (int i = 0; i < 30; ++i)
         pump_all();
     measuring = false;
-    CHECK(count == 512 * batch.size());
+    number count = 0;
+    for (const auto& sink : sinks) {
+        CHECK(sink.count == 512);
+        count += sink.count;
+    }
     for (auto* replica : {&first, &second, &third}) {
         CHECK(replica->instance.inspect().applied == count + 1);
         CHECK(replica->app.save() == first.app.save());

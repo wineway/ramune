@@ -11,7 +11,7 @@ void load::report(number drops, number remote, number max_lag) const {
     if (!cfg.raw.empty()) {
         raw.exceptions(std::ios::failbit | std::ios::badbit);
         raw.open(cfg.raw);
-        raw << "event,due_ns,submitted_ns,applied_ns\n";
+        raw << "event,due_ns,submitted_ns," << (direct ? "applied_ns" : "returned_ns") << '\n';
     }
     for (number i = 0; i < issued; ++i) {
         auto& s = data[i];
@@ -34,8 +34,8 @@ void load::report(number drops, number remote, number max_lag) const {
     };
     auto wall = double(end - begin);
     std::cout << std::format(
-        R"({{"workload":"{}","transport":"{}","storage":"{}","orders":{},"warmup":{},"offered":{},"rate":{},"batch":{},"wait_ns":{},"window":{},"pipeline":{},"apply_budget":{},"leader_delay_us":{},"follower_delay_us":{},"heartbeat_us":{},"reject_policy":{},"accepted":{},"rejected":{},"busy_polls":{},"drops":{},"application_errors":{},"filled":{},"applied_ahead_of_local_disk":{},"max_durable_lag":{},"mean_batch":{:.3f},"elapsed_ns":{},"throughput":{:.1f},"leader_cpu_ns":{:.2f},"process_cpu_ns":{:.2f})",
-        cfg.workload, cfg.transport, cfg.storage, cfg.workload == "null" ? 0 : cfg.orders,
+        R"({{"api":"{}","workload":"{}","transport":"{}","storage":"{}","orders":{},"warmup":{},"offered":{},"rate":{},"batch":{},"wait_ns":{},"window":{},"pipeline":{},"apply_budget":{},"leader_delay_us":{},"follower_delay_us":{},"heartbeat_us":{},"reject_policy":{},"accepted":{},"rejected":{},"busy_polls":{},"drops":{},"application_errors":{},"filled":{},"applied_ahead_of_local_disk":{},"max_durable_lag":{},"mean_batch":{:.3f},"elapsed_ns":{},"throughput":{:.1f},"leader_cpu_ns":{:.2f},"process_cpu_ns":{:.2f})",
+        cfg.api, cfg.workload, cfg.transport, cfg.storage, cfg.workload == "null" ? 0 : cfg.orders,
         cfg.warmup, issued, cfg.rate, cfg.group.batch, cfg.wait_ns, cfg.group.window,
         cfg.group.pipeline, cfg.group.apply_budget, cfg.leader_delay_us, cfg.follower_delay_us,
         cfg.heartbeat_us, cfg.reject, completed, rejects, blocked, drops, app_errors, fills, remote,
@@ -46,6 +46,11 @@ void load::report(number drops, number remote, number max_lag) const {
         cfg.group.prefault, usage.ru_minflt, usage.ru_majflt, leader.ru_nivcsw, leader.ru_nvcsw);
     std::cout << std::format(R"(,"net_budget":{},"io_budget":{})", cfg.network_budget,
                              cfg.disk_budget);
+    std::cout << std::format(
+        R"(,"leader_runtime":{{"frame_requests":{},"frame_hits":{},"future_allocations":{},"future_upstream_allocations":{}}})",
+        after_frames.requests - before_frames.requests, after_frames.hits - before_frames.hits,
+        after_runtime.future_allocations - before_runtime.future_allocations,
+        after_runtime.future_upstream_allocations - before_runtime.future_upstream_allocations);
     if (!provider.empty()) {
         std::cout
             << ",\"leader_fabric\":{\"provider\":" << std::quoted(provider)
@@ -67,8 +72,8 @@ void load::report(number drops, number remote, number max_lag) const {
             after_disk.write_bytes - before_disk.write_bytes, after_disk.busy - before_disk.busy,
             after_disk.failed - before_disk.failed);
     }
-    stats("submit_to_apply_ns", submit);
-    stats("arrival_to_apply_ns", arrival);
+    stats(direct ? "submit_to_apply_ns" : "submit_to_result_ns", submit);
+    stats(direct ? "arrival_to_apply_ns" : "arrival_to_result_ns", arrival);
     stats("queue_ns", queue);
     std::cout << "}\n";
 }

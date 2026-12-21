@@ -1,30 +1,35 @@
 #pragma once
-#include <ramune/group.hpp>
+
+#include <functional>
 #include <thread>
+
+#include <ramune/group.hpp>
 
 namespace ramune {
 
 // Per-shard networking with heterogeneous state machines. Registration is
 // cold. The dispatch table borrows the groups until the poller is drained.
-template <Transport Net>
+template <pollable_transport Net>
 class shard {
     struct registration {
         number id;
-        void* instance;
-        bool (*poll)(void*, std::size_t);
-        void (*deliver)(void*, const message&);
-        void (*stop)(void*);
-        bool (*drained)(void*);
+        std::move_only_function<bool(std::size_t) const> poll;
+        std::move_only_function<void(const message&) const> deliver;
+        std::move_only_function<void() const> stop;
+        std::move_only_function<bool() const> drained;
     };
+
     Net& net_;
     std::vector<registration> groups_;
     std::thread::id owner_ = std::this_thread::get_id();
     std::size_t cursor_{}, network_budget_, group_budget_, io_budget_;
     bool closing_{}, failed_{};
+
     void receive(const message& m) {
         auto it = std::ranges::lower_bound(groups_, m.group, {}, &registration::id);
-        if (it != groups_.end() && it->id == m.group)
-            it->deliver(it->instance, m);
+        if (it != groups_.end() && it->id == m.group) {
+            it->deliver(m);
+        }
     }
 
 public:
@@ -32,47 +37,56 @@ public:
                    std::size_t io_budget = 16)
         : net_(net), network_budget_(network_budget), group_budget_(group_budget),
           io_budget_(io_budget) {
-        if (!network_budget || !group_budget || !io_budget)
+        if (!network_budget || !group_budget || !io_budget) {
             throw std::invalid_argument("empty poll budget");
+        }
     }
-    template <class G>
-    void add(G& g) {
+
+    template <log_storage Store, state_machine Machine, clock_source Time>
+    void add(group<Net, Store, Machine, Time>& g) {
         assert(owner_ == std::this_thread::get_id());
         const auto id = g.protocol().limits().group;
         auto it = std::ranges::lower_bound(groups_, id, {}, &registration::id);
-        if (closing_ || (it != groups_.end() && it->id == id))
+        if (closing_ || (it != groups_.end() && it->id == id)) {
             throw std::logic_error("duplicate group or shard closing");
-        groups_.insert(
-            it,
-            registration{id, &g, [](void* p, std::size_t n) { return static_cast<G*>(p)->poll(n); },
-                         [](void* p, const message& m) { static_cast<G*>(p)->receive(m); },
-                         [](void* p) { static_cast<G*>(p)->stop(); },
-                         [](void* p) { return static_cast<G*>(p)->drained(); }});
+        }
+        groups_.insert(it, registration{
+                               id,
+                               [&g](std::size_t budget) { return g.poll(budget); },
+                               [&g](const message& packet) { g.receive(packet); },
+                               [&g] { g.stop(); },
+                               [&g] { return g.drained(); },
+                           });
     }
-    bool failed() const noexcept { return failed_; }
-    rt::poll_result poll(rt::poll_phase phase) noexcept {
+
+    [[nodiscard]] bool failed() const noexcept { return failed_; }
+
+    [[nodiscard]] rt::poll_result poll(rt::poll_phase phase) noexcept {
         assert(owner_ == std::this_thread::get_id());
         try {
             if (!closing_ && (phase == rt::poll_phase::draining || failed_)) {
                 closing_ = true;
-                for (const auto& r : groups_)
-                    r.stop(r.instance);
+                for (const auto& r : groups_) {
+                    r.stop();
+                }
                 net_.stop();
             }
             bool work =
                 (!closing_ || !net_.idle()) && net_.poll(network_budget_, [&](const message& m) {
-                    if (!closing_)
+                    if (!closing_) {
                         receive(m);
+                    }
                 });
             const auto count = std::min(group_budget_, groups_.size());
             for (std::size_t i = 0; i < count; ++i) {
                 const auto& r = groups_[cursor_];
-                work |= r.poll(r.instance, io_budget_);
-                if (++cursor_ == groups_.size())
+                work |= r.poll(io_budget_);
+                if (++cursor_ == groups_.size()) {
                     cursor_ = 0;
+                }
             }
             if (closing_ && net_.idle() &&
-                std::ranges::all_of(groups_, [](const auto& r) { return r.drained(r.instance); })) {
+                std::ranges::all_of(groups_, [](const auto& r) { return r.drained(); })) {
                 return phase == rt::poll_phase::draining ? rt::poll_result::drained
                                                          : rt::poll_result::idle;
             }

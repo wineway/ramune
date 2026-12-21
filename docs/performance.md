@@ -4,7 +4,52 @@ The primary metric is P99.9 latency from submitting a command to receiving the a
 
 **These are local, in-memory results.** The benchmark simulates durability completions for votes and log entries. Latency and throughput on AWS EFA with PCIe NVMe remain unmeasured.
 
-## Test environment
+## Choosing a submission API
+
+Both `ramune_bench` and `ramune_io_bench` accept `--api`. Choose the completion point that the client observes. The coroutine modes issue one call at a time on the owning shard. In `apply_batch` that call can cover multiple commands.
+
+| API | Work in the timed interval | Completion timestamp |
+| --- | --- | --- |
+| `apply` | Start a child task, encode a typed command, submit it, wait for application, decode the result, and resume the caller | After `co_await g.apply(input)` returns |
+| `submit` | Encode and submit one command immediately, await its independent future and retrieve the decoded reply | After the caller resumes |
+| `apply_batch` | Submit the commands due together, await every reply, and return the whole batch to the caller | One return timestamp for the entire batch |
+| `direct` (default) | Submit a batch of pre-encoded commands to the pipelined byte API | At entry to each result sink, before decoding |
+
+For the typed paths, command generation precedes the submission timestamp. The adapter performs byte encoding and result decoding inside the timed call. With `--rate 0`, single-command modes measure one outstanding write. With `--api apply_batch --rate 0`, the caller waits for each full batch before submitting another. The direct path can keep several batches in flight. These different concurrency levels matter when interpreting throughput and queueing.
+
+```bash
+for api in apply submit apply_batch direct; do
+    build/release/ramune_bench --api "$api" --workload book --orders 100000 \
+        --samples 1000000 --warmup 50000 --cpus 2,4,6 --rate 200000
+done
+```
+
+Repeat with `--rate 0` to remove the external schedule. The [collection script](../scripts/measure.py) also accepts `--api`. When warmup ends, the leader records the public okonomiyaki counters for coroutine frames and future states. The JSON field `leader_runtime` gives their changes during measurement. `frame_requests` includes frames served from a cache. `future_allocations` counts logical requests for shared states, including pooled ones. `future_upstream_allocations` counts new allocations from the pool's upstream resource.
+
+## Comparing the four APIs
+
+The [50 individual runs](results/requests.csv) used the mixed order stream with 100,000 resting orders, 50,000 warmup commands and 1,000,000 measured commands per run. Each of the two arrival schedules ran five rounds on the same three pinned cores described below. Each round rotated the starting point in the sequence of the old direct path at `f22d8f6`, the current direct path, `apply`, `submit` and `apply_batch`. The old binary used the same arguments without `--api`. All replicas converged on the same book in every run. No commands were rejected, and the leader recorded zero dropped sends and zero application errors.
+
+Latency columns are in microseconds. Each cell gives the median of the five runs for that metric, except for the worst P99.9 column. The submission columns use the API-specific end points above. The arrival column includes any delay before submission. An unpaced run uses `--rate 0`.
+
+| Offered load | API | Million commands/s | P50 | P99 | P99.9 | Worst P99.9 | Arrival P99.9 | Mean batch |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 200k/s | `direct` at `f22d8f6` | 0.200 | 1.324 | 4.456 | 12.302 | 18.409 | 15.627 | 1.003 |
+| 200k/s | `direct` | 0.200 | 1.334 | 2.410 | 11.670 | 18.700 | 14.403 | 1.002 |
+| 200k/s | `apply` | 0.200 | 1.438 | 2.148 | 11.272 | 14.598 | 18.252 | 1.000 |
+| 200k/s | `submit` | 0.200 | 1.404 | 2.864 | 11.452 | 12.365 | 18.519 | 1.000 |
+| 200k/s | `apply_batch` | 0.200 | 1.432 | 2.286 | 12.023 | 12.674 | 16.590 | 1.004 |
+| Unpaced | `direct` at `f22d8f6` | 3.189 | 8.245 | 17.085 | 26.377 | 27.224 | 28.123 | 16.000 |
+| Unpaced | `direct` | 3.167 | 8.308 | 17.668 | 27.501 | 29.406 | 29.918 | 16.000 |
+| Unpaced | `apply` | 0.650 | 1.428 | 2.047 | 7.955 | 9.820 | 8.197 | 1.000 |
+| Unpaced | `submit` | 0.673 | 1.370 | 1.965 | 8.343 | 10.026 | 9.362 | 1.000 |
+| Unpaced | `apply_batch` | 2.799 | 5.255 | 10.579 | 21.691 | 21.983 | 22.066 | 16.000 |
+
+For one million unpaced commands, `apply` requested one million child frames and one million shared wakeup states. `submit` requested one million result states with no child frames. With a batch size of 16, `apply_batch` requested 62,500 frames and 62,500 wakeup states. The direct API requested neither. The current runs recorded zero upstream future allocations after warmup. The earlier binary did not report these counters, so its corresponding CSV fields are empty.
+
+The host was shared. Compare the spread between the median and the slowest run before attributing a tail-latency difference to a code change. The direct and coroutine measurements also include different work and allow different numbers of outstanding calls.
+
+## Reference measurements for the direct API
 
 The [per-run data](results/memory.csv) comes from 24 separate process runs on 2026-12-21. The host ran Linux 7.3.8 on an Intel Core i7-11700T. The release build used GCC 15.2 with `-O3 -g -DNDEBUG`. Each process pinned three okonomiyaki shards to logical CPUs 2, 4, and 6 on distinct physical cores. Replicas communicated through in-process single-producer, single-consumer channels and used an in-memory log with pages touched at startup.
 
@@ -66,12 +111,13 @@ The [workload generator](../bench/workload.hpp) supports three command streams. 
 
 ### Metrics and admission
 
-- `submit_to_apply_ns` starts just before the leader's `propose_batch` call and ends at callback entry when the result is available. Commands in the same batch share a submission timestamp.
-- `arrival_to_apply_ns` starts at scheduled arrival and includes generator lateness, encoding, batch waiting, and backpressure. `queue_ns` measures the difference between scheduled arrival and submission. Each distribution uses nearest-rank percentiles. Subtracting two percentiles does not yield the queueing percentile.
+- `submit_to_apply_ns` starts just before the leader's `propose_batch` call and ends at sink entry when the result is available. Commands in the same batch share a submission timestamp.
+- `submit_to_result_ns` measures through caller resumption for `apply`, `submit`, and `apply_batch`. The last raw CSV column is `returned_ns` for these modes and `applied_ns` for `direct`.
+- `arrival_to_apply_ns` or `arrival_to_result_ns` starts at scheduled arrival and includes generator lateness, encoding, batch waiting, and backpressure. `queue_ns` measures the difference between scheduled arrival and submission. Each distribution uses nearest-rank percentiles. Subtracting two percentiles does not yield the queueing percentile.
 - A positive rate uses a fixed arrival schedule. The generator retries `busy` by default while preserving the original arrival time. With `--reject` it rejects immediately on backpressure. Uncompleted requests have a completion timestamp of zero in the raw data. Percentiles include only successful samples. With `--rate 0` there is no external arrival schedule, and waiting under backpressure reduces throughput.
 - `throughput` is the number of successful completions divided by elapsed wall time. `drops` counts sends refused by the leader's transport. Check `leader_fabric` for lower-level TCP and EFA errors. `process_cpu_ns` is process CPU time per successful request. In three-process runs it covers the leader process only.
 
-The benchmark uses the batch callback API. Defaults are `--batch 16 --window 256 --pipeline 8 --wait-ns 0 --apply-budget 64 --net-budget 32 --io-budget 16 --heartbeat-us 500`. After warmup, `ramune_test_noalloc` observed zero C++ dynamic allocations while processing 4,608 mazesoba commands on three replicas. This test excludes provider internals and the future API.
+The direct API is the default. The remaining defaults are `--batch 16 --window 256 --pipeline 8 --wait-ns 0 --apply-budget 64 --net-budget 32 --io-budget 16 --heartbeat-us 500`. After warmup, `ramune_test_noalloc` observed zero C++ dynamic allocations while processing 4,608 mazesoba commands on three replicas. This allocation test covers the direct API with in-memory backends. The structured APIs still use a shared wakeup state as described in [TODO.md](../TODO.md).
 
 ### Backpressure and slow storage
 

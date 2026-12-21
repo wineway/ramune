@@ -1,5 +1,5 @@
 #include <cassert>
-#include <ramune/nvme.hpp>
+#include <ramune/storage/nvme.hpp>
 #include <spdk/env.h>
 #include <spdk/nvme.h>
 #include <thread>

@@ -64,9 +64,9 @@ The first test uses separate creation and recovery processes to check multi-bloc
 
 ## Device and WAL contract
 
-[BlockDevice](../include/ramune/device.hpp) expresses offsets and lengths in bytes. Both must be aligned to logical blocks. Startup uses synchronous reads and writes. During operation, `try_write` returns `accepted`, `busy`, or `failed`. The device can borrow a write buffer until completion and must return the original tag. When the device is busy, the caller keeps the request queued and retries while polling. A successful completion guarantees that the written bytes remain readable after power loss. Each queue has one owning thread. Drain or reliably fence all DMA before releasing resources.
+[block_device](../include/ramune/storage/device.hpp) expresses offsets and lengths in bytes. Both must be aligned to logical blocks. Startup uses synchronous reads and writes. During operation, `try_write` returns `accepted`, `busy`, or `failed`. The device can borrow a write buffer until completion and must return the original tag. When the device is busy, the caller keeps the request queued and retries while polling. A successful completion guarantees that the written bytes remain readable after power loss. Each queue has one owning thread. Drain or reliably fence all DMA before releasing resources.
 
-The [journal](../include/ramune/journal.hpp) uses two publication roots and two data banks in an exclusive extent. Each root record and each batch descriptor occupies one logical block. Numeric fields use little-endian encoding. CRC32 detects transmission and storage errors. The persistent format has no online upgrade protocol.
+The [journal](../include/ramune/storage/journal.hpp) uses two publication roots and two data banks in an exclusive extent. Each root record and each batch descriptor occupies one logical block. Numeric fields use little-endian encoding. CRC32 detects transmission and storage errors. The persistent format has no online upgrade protocol.
 
 1. **Open the extent.** `create` checks that the entire required extent is zero before writing anything. It rejects residual data. `recover` validates both roots, identity, geometry, checksums, and consecutive sequence numbers. The only valid single-root state occurs if power fails during initial creation after the first root is written. Recovery stops if it cannot determine the correct version.
 2. **Append a batch.** A batch that fits in a descriptor block takes one write. For a larger batch, the journal persists the entire body before publishing its descriptor. Batches may complete out of order. Cumulative acknowledgments advance only across contiguous valid writes.
@@ -109,14 +109,14 @@ Set the variables below for each node's authorized extent. `FIRST_LBA` and `LBA_
 source scripts/spdk_env.sh
 taskset -c "$CPU" build/io/ramune_io_bench "$ID" "$MODE" "$TRID" \
   "$NSID" "$FIRST_LBA" "$LBA_COUNT" \
-  --transport efa --domain "$EFA_DOMAIN" --workload book --orders 100000 \
+  --transport efa --domain "$EFA_DOMAIN" --api apply --workload book --orders 100000 \
   --samples 1000000 --warmup 50000 --rate 200000 --batch 16 --window 256 \
   --pipeline 8 --fabric-depth 128 --nvme-depth 64
 ```
 
-1. Run one process per host with IDs 1, 2, and 3. Set `MODE` to `create` on the first run. Use identical workload, warmup, sample count, initial order count, batch size, and format settings. Check the capacity formula before first use. The benchmark sets C to `max(samples+warmup+32, window)` and S to `25*orders+8192`, or 8192 for the null state machine.
+1. Run one process per host with IDs 1, 2, and 3. Set `MODE` to `create` on the first run. Use identical submission API, workload, warmup, sample count, initial order count, batch size, and format settings. Check the capacity formula before first use. The benchmark sets C to `max(samples+warmup+32, window)` and S to `25*orders+8192`, or 8192 for the null state machine.
 2. Each process prints `address HEX`. Write two lines of `PEER_ID HEX` to each process's standard input, one from each of the other nodes. Treat the address as opaque bytes. Wait for all three processes to print `ready`. Address exchange provides no authentication.
-3. Send `go` to nodes 3, 2, and 1 in that order. Node 1 starts an election. Wait for node 1's JSON report and a `checksum N` line from each process. Compare the checksums and send `quit` to all three. The submission latency covers the interval through application. The control thread sorts samples outside the measurement window.
+3. Send `go` to nodes 3, 2, and 1 in that order. Node 1 starts an election. Wait for node 1's JSON report and a `checksum N` line from each process. Compare the checksums and send `quit` to all three. With `--api apply` the submission latency ends when the caller receives the decoded result. See the [measurement guide](performance.md#choosing-a-submission-api) for other completion points. The control thread sorts samples outside the measurement window.
 4. Switch `MODE` to `recover` with exactly the same workload and extents. Exchange addresses again and start the run. Recovery rebuilds the initial orders from the same parameters and replays the retained suffix after confirmation in a new term. It submits no new application commands. Check that all six checksums from creation and recovery agree. Use fresh, blank extents for each new benchmark.
 5. Compare `--transport efa`, `--transport efa-direct`, `--no-inject`, `--packet-size`, `--fabric-depth`, `--nvme-depth`, `--net-budget`, and `--io-budget`. Inspect the actual negotiated settings in the JSON report. Loopback runs validate integration and recovery only.
 

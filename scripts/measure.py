@@ -19,8 +19,9 @@ def cases(config):
             for depth in (1, 4, 8, 16):
                 yield f"batch-{batch}-pipeline-{depth}", [
                     "--batch", str(batch), "--pipeline", str(depth)]
-        for wait in (1000, 5000, 10000):
-            yield f"wait-{wait}", ["--wait-ns", str(wait)]
+        if config.api in ("direct", "apply_batch"):
+            for wait in (1000, 5000, 10000):
+                yield f"wait-{wait}", ["--wait-ns", str(wait)]
         for which in ("leader", "follower"):
             for delay in (40, 200):
                 yield f"{which}-delay-{delay}", [f"--{which}-delay-us", str(delay)]
@@ -41,6 +42,7 @@ def main():
     p.add_argument("--repeat", type=int, default=3)
     p.add_argument("--cpus")
     p.add_argument("--transport", default="memory")
+    p.add_argument("--api", choices=["direct", "apply", "submit", "apply_batch"], default="direct")
     p.add_argument("--sweep", action="store_true")
     args = p.parse_args()
     if args.repeat < 1:
@@ -48,6 +50,8 @@ def main():
     args.output.mkdir(parents=True, exist_ok=True)
     base = [str(args.binary), "--samples", str(args.samples), "--warmup", str(args.warmup),
             "--rate", str(args.rate), "--transport", args.transport]
+    if args.api != "direct":
+        base += ["--api", args.api]
     if args.cpus:
         base += ["--cpus", args.cpus]
     meta = dict(command=base, system=platform.platform(), cpus=args.cpus,
@@ -69,10 +73,11 @@ def main():
                 r.update(case=name, run=i, command=cmd)
                 print(json.dumps(r), file=results, flush=True)
                 runs.append(r)
-            p999 = [r["submit_to_apply_ns"]["p999"] for r in runs]
+            end = "apply" if args.api == "direct" else "result"
+            p999 = [r[f"submit_to_{end}_ns"]["p999"] for r in runs]
             row = [name, args.repeat, statistics.median(r["throughput"] for r in runs),
                    statistics.median(p999), max(p999),
-                   statistics.median(r["arrival_to_apply_ns"]["p999"] for r in runs),
+                   statistics.median(r[f"arrival_to_{end}_ns"]["p999"] for r in runs),
                    sum(r["rejected"] for r in runs), sum(r["drops"] for r in runs),
                    sum(r["application_errors"] for r in runs)]
             table.writerow(row)

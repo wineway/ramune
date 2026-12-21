@@ -47,7 +47,9 @@ struct replica {
     replica(shared_state& shared, options o)
         : state(shared), id(o.self), net(shared.channels, id, shared.cfg),
           memory(o, shared.cfg, shared.base), app(make_app<App>(shared.cfg)),
-          g(o, net, memory, app, {}, timing{shared.cfg.heartbeat_us, 30'000'000, id}),
+          g(o, net, memory, app, {},
+            timing{std::chrono::microseconds{shared.cfg.heartbeat_us}, std::chrono::seconds{30},
+                   id}),
           loop(net, shared.cfg.network_budget, 1, shared.cfg.disk_budget) {
         loop.add(g);
     }
@@ -104,6 +106,8 @@ struct replica {
         }
     }
     rt::poll_result poll(rt::poll_phase phase) noexcept {
+        if (id == 1 && phase == rt::poll_phase::draining)
+            state.generator.stopping = true;
         auto result = loop.poll(phase);
         if (phase != rt::poll_phase::draining && !state.failed.load() && !done) {
             try {
@@ -119,24 +123,39 @@ struct replica {
 template <class App>
 void run(const settings& cfg) {
     shared_state state(cfg);
+    replica<App>* leader{};
     rt::scheduler_options runopts;
     runopts.cpus = cfg.cpus;
     runopts.make_pollers = [&](std::size_t i) {
         options o = cfg.group;
         o.self = static_cast<node_id>(i + 1);
         std::vector<rt::poller> pollers;
-        pollers.push_back(make_poller(std::make_unique<replica<App>>(state, o)));
+        auto member = std::make_unique<replica<App>>(state, o);
+        if (i == 0)
+            leader = member.get();
+        pollers.push_back(make_poller(std::move(member)));
         return pollers;
     };
     rt::scheduler scheduler(3, runopts);
+    std::optional<rt::future<void>> caller;
+    if (!state.generator.direct)
+        caller.emplace(
+            scheduler.submit(0, [leader] { return leader->state.generator.requests(leader->g); }));
     state.go.store(true);
     auto timeout = now() + 60'000'000'000ull +
                    (cfg.rate ? (cfg.samples + cfg.warmup) * 1'000'000'000 / cfg.rate : 0);
-    while (state.completed.load() != 3 && !state.failed.load() && now() < timeout)
+    while (state.completed.load() != 3 && !state.failed.load() && now() < timeout) {
+        if (caller && caller->is_ready()) {
+            caller->get();
+            caller.reset();
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
     scheduler.shutdown();
     if (state.failure)
         std::rethrow_exception(state.failure);
+    if (caller)
+        caller->get();
     if (state.completed.load() != 3)
         throw std::runtime_error("timed out waiting for convergence");
     if (state.output_data[0] != state.output_data[1] ||

@@ -4,7 +4,7 @@
 
 Each `group` represents one replica. The log follows the prefix rules in the [Raft paper](https://raft.github.io/raft.pdf). Membership changes use joint consensus. [Ongaro’s dissertation](https://web.stanford.edu/~ouster/cgi-bin/papers/OngaroPhD.pdf) describes the basis for the read barrier. Ramune tracks writes reaching the device, durability notifications, and state machine progress separately.
 
-- **Shard ownership.** One okonomiyaki shard owns the local `group`, `core`, state machine, device queues, and completion callbacks. Route work from other shards through `scheduler::submit`. Access the state machine and call `inspect()` only on the owning shard.
+- **Shard ownership.** One okonomiyaki shard owns the local `group`, `core`, state machine, device queues, and pending requests. Route work from other shards through `scheduler::submit`. Access the state machine and call `inspect()` only on the owning shard.
 - **Group identity.** Set `options.group` to the same fixed, nonzero value on every replica. Node IDs range from 1 to 64. `bit(i)` selects bit `i-1`. Every node, including a new learner, must start with the same membership configuration and deterministic application state. The default mask of 7 selects nodes 1, 2, and 3.
 - **Voting history.** Each ID has one durable voting history. Fence old processes and DMA before reopening a replica. Choose an `incarnation` distinct from any that could still produce callbacks. If a node loses its media, rejoin it as a learner under a new ID. Never reuse a voting identity on a blank disk. Bind routes to authenticated peers. The examples use a standard-input control channel intended for trusted environments.
 - **Failures and progress.** The protocol allows lost, delayed, reordered, and duplicate messages, process crashes, and simultaneous power loss across the group. The original media must retain all writes acknowledged as durable. The model assumes non-Byzantine nodes, devices that honor the storage contract, and detectable encoding corruption. Progress requires an eventually reachable quorum, continued polling, sufficient log space, and timely I/O completion. Reads do not depend on leases.
@@ -33,12 +33,12 @@ On the leader, either `commit` or `durable` can be ahead. A restart resets the v
 
 | Step | Action | Rule |
 | --- | --- | --- |
-| 1 | Submit a batch | The state machine checks command formats. The leader reserves consecutive indices and waiter slots. |
+| 1 | Submit a batch | The state machine checks command formats. The leader reserves consecutive indices. The driver records each destination before dispatching I/O. |
 | 2 | Submit the local WAL write and send AppendEntries | For ordinary entries the leader can send after submitting the write, while the local device is still working. |
 | 3 | A follower sends an ACK | The preceding index and term match, and the log is durably contiguous through the request endpoint. |
 | 4 | Compute the quorum position | The leader counts its own `durable` position and each peer’s cumulative ACKs matched by term and sequence number. |
 | 5 | Advance commitment and apply a bounded span | The direct commit point must belong to the current term. Earlier terms commit indirectly as part of the prefix. |
-| 6 | Return application results | Once `executed` reports completion of the whole span, the driver completes callbacks or futures in index order. |
+| 6 | Return application results | Once `executed` reports completion of the whole span, the driver delivers results in index order and signals each completed task or future. |
 
 Suppose the durable positions are `[40, 43, 42]`, with the leader first, and index 42 belongs to the current term. The leader can commit and apply through 42 and return the results. Its local snapshot can advance only to 40. If all three machines lose volatile memory, a candidate still needs durable votes from a majority. A candidate missing the committed prefix cannot win a subsequent election. Once a new leader commits a no-op in its own term, it can confirm and replay the retained suffix.
 
@@ -50,21 +50,58 @@ A follower receiving a shorter duplicate request can acknowledge only through th
 
 ## Application API
 
-Most applications need [group.hpp](../include/ramune/group.hpp), [shard.hpp](../include/ramune/shard.hpp), and [services.hpp](../include/ramune/services.hpp). See [matching.cpp](../examples/matching.cpp) for a complete, buildable example.
+Use [group.hpp](../include/ramune/group.hpp) on the owning shard. [matching.cpp](../examples/matching.cpp) shows how to register a group with a [shard](../include/ramune/shard.hpp) and run a client coroutine. The transport, storage and state machine must outlive the group. Finish the group's tasks and drain its I/O before releasing those objects.
 
 | Call | Contract |
 | --- | --- |
-| `propose(command, mode, deadline)` | Returns an `okonomiyaki::runtime::future<result>`. The default mode waits for application. |
-| `propose_batch(values, callbacks, mode, deadline)` | Admits or rejects the whole batch. Pass an empty callback span to skip waiting, or one callback per command. |
-| `read_index(deadline)` | Allows one active read round per group. On success, read local state on the owning shard. |
-| `reconfigure(mask, deadline)` | Allows one active change per group. Success means the final configuration has committed. |
-| `checkpoint(prepared, deadline)` | Publishes an immutable image prepared from the same replica and log base. |
-| `cancel(index)` | Releases the matching ordinary command waiter. The log entry remains. |
+| `apply(input, until)` | A lazy `rt::task<reply_type>` takes the command by value and starts on await. It returns after application or a terminal error. |
+| `submit(input, until)` | Consumes the command now and returns an independent `rt::future<reply_type>`. The future may cross shards. |
+| `apply_batch(input, replies, until)` | A lazy `rt::task<status>` borrows both spans until it returns. See the batch contract below. |
+| `propose(bytes, mode, until)` | Eager `rt::future<result>`. The default is `wait_for::applied`. With `wait_for::committed` the output is empty. |
+| `propose_batch(values, sinks, mode, until)` | Eager byte submission with one borrowed sink per command. Omit the sinks and mode to submit without waiting. |
+| `read_index(until)` | Allows one active read round per group. On success, read local state on the owning shard. |
+| `reconfigure(mask, until)` | Allows one active change per group. Success means the final configuration has committed. |
+| `checkpoint(prepared, until)` | Publishes an immutable image prepared from the same replica and log base. |
+| `cancel(position)` | Resolves one matching write with `unknown`. The log entry remains. |
 | `campaign()` | Starts an immediate election for bootstrap or controlled tests. Normal timeouts trigger pre-voting. |
-| `poll(budget)` | Processes expirations, up to `budget` device callbacks, one bounded application span, and timers that are due. |
-| `stop()` / `close()` | Stops admission and completes pending requests with `unknown`. Keep polling until `drained()` before releasing resources. |
+| `poll(budget)` | Processes expirations, up to `budget` device completions, one bounded application span, and timers that are due. |
+| `stop()` / `close()` | Stop admission and resolve outstanding requests with `unknown`. Keep polling until `drained()`. |
 
-An immediate `ok` from `propose_batch` means the driver admitted the batch. Direct callbacks are `noexcept` function pointers. They must never block or reenter the driver. Keep each callback context alive until that callback returns. If an adapter throws, the driver may deliver `unknown` before the submission call returns. The argument arrays need to remain valid only during submission. The `term` and `index` fields of `result` correlate waiters with entries. Applications handle deduplication across requests.
+### How a task owns a write
+
+1. Calling `apply` places a copy or a moved command in the child task. Destroying the task before starting it has no effect on Raft. The deadline is checked when the task runs.
+2. On the owner, the [driver](../include/ramune/detail/driver.hpp) validates and encodes the command. A synchronous `core::step` decides admission. A rejected request has no log position. For an accepted write, the driver records a reference to the suspended operation before submitting storage or network effects. A synchronous adapter failure at this point can already produce `unknown`.
+3. The coroutine frame holds the result, the number of outstanding replies, and the wakeup signal. The bounded [request registry](../include/ramune/detail/pending.hpp) routes completions by term and index. Each slot is released before publication. Unwinding a task detaches its remaining references and leaves reused slots alone.
+4. When the final reply arrives, one `rt::promise<void>` wakes the task through okonomiyaki's public future API. The scheduler resumes the caller on the owning shard. The [runtime TODO](../TODO.md) covers removing the separate shared state for this local signal.
+
+Use `submit` to start several commands before awaiting any of them. The independent future owns the result even if the submitting scope has returned. Abandoning the future never retracts an admitted entry. If cancellation is needed, ask `submit` to fill a `log_position` during admission. The position contains the entry's `term_id` and `log_index`. A rejection clears the position. `cancel` returns false for an empty position, a different term, a reused slot, or a request that already completed.
+
+```cpp
+ramune::log_position position;
+auto pending = orders.submit(offer, position, until);
+if (client_disconnected)
+    (void)orders.cancel(position);
+auto reply = co_await std::move(pending);
+```
+
+### Batch and result lifetimes
+
+For `apply_batch`, use equally sized, nonempty spans of at most `options.batch` entries. Keep the input stable and reserve exclusive access to the outputs through the await. The group admits all commands together or leaves the reply array untouched. After admission the task returns `status::ok` once every output is settled. Individual commands can have different outcomes. For example, one command can apply before a timeout resolves the remaining positions with `unknown`. If a result decoder throws, the task propagates the exception after all registrations have been released.
+
+```cpp
+std::array<book::command, 2> input{offer, bid};
+std::array<ramune::application_reply<book::apply_result>, 2> replies;
+const auto admission = co_await orders.apply_batch(input, replies, until);
+if (admission == ramune::status::ok) {
+    for (const auto& reply : replies) {
+        // Check reply.result before consuming the book's apply_result.
+    }
+}
+```
+
+For the direct `propose_batch` API, a return value of `ok` means admission. Command bytes are consumed synchronously. Pass `std::span{sinks}` with one callable per command. Each sink must stay alive through its single invocation with `const ramune::result&`, which can occur before submission returns on adapter failure. Copy any result data needed later. Sinks must be `noexcept`, nonblocking and non-reentrant. A rejected batch calls no sinks.
+
+A machine without a codec uses `ramune::command` and `ramune::result`. Read the framework status from `code`, the application bytes from `value`, and the position from `position()`. A typed machine uses `application_reply<T>` with a `position` and `std::expected<T, status> result`. An applied order that the book rejects still has a value. Applications handle retries and deduplication.
 
 | Status | Meaning |
 | --- | --- |
@@ -76,11 +113,20 @@ An immediate `ok` from `propose_batch` means the driver admitted the batch. Dire
 | `failed` | The replica has stopped serving after a local failure. Fence it, investigate, and recover. |
 | `closed` | Shutdown has begun. |
 
-A replaceable monotonic clock supplies time in microseconds. `deadline` is absolute and `never` allows an indefinite wait. Polling processes expirations. A missing reply leaves open the possibility that the command executed.
+A replaceable `clock_source` returns an absolute `ramune::deadline`, an alias for `std::chrono::steady_clock::time_point`. The default `no_deadline` allows an indefinite wait. Polling processes expirations. A missing reply leaves open the possibility that the command executed.
+
+### Migrating existing clients
+
+- Use `std::chrono::steady_clock::now() + 5ms` with `std::chrono_literals` for an absolute deadline. Set `timing::heartbeat` and `timing::election` with chrono durations. Fake clocks return time points.
+- Replace numeric cancellation with a `log_position`. Trade sinks now accept a `log_index` and a fill. Use `.value` at an integer boundary.
+- Replace `completion` records with a span of callable objects, or omit that argument to skip replies. Use `apply` for a local coroutine and `submit` for an independently owned result.
+- Use the concepts in [services.hpp](../include/ramune/services.hpp). The canonical backend headers live under `ramune/transport/`, `ramune/storage/`, and `ramune/adapters/`. The former top-level backend paths forward to them. Wire messages, WAL records, and snapshot formats retain their existing encodings.
 
 ### Driving the core directly
 
-When using [core.hpp](../include/ramune/core.hpp), consume or copy all borrowed spans before the next transition. Submit each valid `effects.io` exactly once and return `persisted` with the original `ticket{incarnation, serial, first}`. Apply each `effects.apply` span once, in order, and report its exact endpoint with `executed{through}`. A restore from `effects.restore` must succeed before you send the associated replies. Keep input storage separate from any output container that the next transition will reset.
+When using [core.hpp](../include/ramune/core.hpp), consume or copy borrowed spans before the next transition. Submit each valid `effects.io` exactly once and return `persisted` with the original `ticket{incarnation, serial, first}`. A restore from `effects.restore` must succeed before you send the associated replies. Keep input storage separate from any output container that the next transition will reset.
+
+Apply each `effects.apply` span once, in order, and report its exact endpoint with `executed{through}`. If application is deferred across other transitions, call `core::pending_application()` to borrow that range again. It retains the original endpoint even if commitment has advanced further. The next `step` invalidates the new view too. An empty range has both `first` and `last()` equal to zero.
 
 ## Reads, membership, and recovery
 
@@ -106,7 +152,7 @@ auto publication = co_await group.checkpoint(prepared, deadline);
 
 `make_shadow` must construct an independent state machine with the same configuration, initial application state, and snapshot format. Disable external side effects on the shadow. The background job restores the previous snapshot, then replays the captured suffix. Discard the job if the log base changes during the copy.
 
-Once publication is queued, the driver pauses ordinary writes, drains the device, and persists the image and its publication record. A snapshot already submitted to the device may take effect after its waiter times out. For incoming snapshots, `prepare_restore` and `activate_restore` allow a two-stage restore. The mazesoba adapter constructs the replacement book before publication and swaps it in afterward, avoiding a second parse.
+Once publication is queued, the driver pauses ordinary writes, drains the device, and persists the image and its publication record. A snapshot already submitted to the device may take effect after the requesting task times out. For incoming snapshots, `prepare_restore` and `activate_restore` allow a two-stage restore. The mazesoba adapter constructs the replacement book before publication and swaps it in afterward, avoiding a second parse.
 
 The application schedules periodic checkpoints. Defaults are `capacity=8192`, `window=1024`, `batch=16`, `pipeline=8`, and `apply_budget=64`. Ordinary writes reserve at least two control slots, or three while new members catch up. Leave additional space based on peak command rate and worst-case checkpoint duration.
 
@@ -114,7 +160,8 @@ When the ring fills, admission returns `busy`. Repeated failovers can consume th
 
 ## Replaceable services
 
-- `Transport::send` must copy any data it needs to retain before returning. A return value of `false` represents packet loss. A `shard` also requires `poll(budget, receive)`, `stop()`, and `idle()`. Both control and data messages can be retried.
-- `Storage` exposes a validated, idle `opened()` state at construction. The driver then uses `submit`, `poll`, and `idle`. A failed submission or completion stops the group from serving. See the [I/O guide](io.md) for the media contract.
-- `StateMachine::apply(first, entries, results)` receives a contiguous span of application commands and must fill one result per command. Commands can hold up to 256 bytes and results up to 128 bytes. No-ops and membership changes consume indices but are hidden from the application. Execution must be deterministic. Implement `save`, `validate`, and `restore`. An optional `accepts(command)` checks only state-independent format rules.
-- [book_machine](../include/ramune/mazesoba.hpp) uses explicit fields for `encode`, `decode_result`, and snapshots. Each trade callback receives a log index and one fill. A command may generate several fills, and callbacks may run on every replica and during replay. Applications handle client retries, order ID reuse, trade deduplication, and durable publication to external systems.
+- `message_transport::send` must copy any data it needs to retain before returning. A return value of `false` represents packet loss. A `shard` also requires `poll(budget, receive)`, `stop()`, and `idle()`. Both control and data messages can be retried.
+- `log_storage` exposes a validated, idle `opened()` state at construction. The driver then uses `submit`, `poll`, and `idle`. A failed submission or completion stops the group from serving. See the [I/O guide](io.md) for the media contract.
+- `state_machine::apply(first, entries, results)` receives a contiguous span of application commands and must fill one result per command. Commands can hold up to 256 bytes and results up to 128 bytes. No-ops and membership changes consume indices but are hidden from the application. Execution must be deterministic. Implement `save`, `validate`, and `restore`. An optional `accepts(command)` checks only state-independent format rules.
+- A `typed_state_machine` additionally declares `command_type` and `result_type`, plus static `encode(const command_type&)` and `decode_result(const output&)` functions. They convert between domain values and the canonical byte representation.
+- [book_machine](../include/ramune/adapters/mazesoba.hpp) uses explicit fields for `encode`, `decode_result`, and snapshots. Each nonthrowing trade sink receives a `log_index` and one fill. A command may generate several fills, and callbacks may run on every replica and during replay. Applications handle client retries, order ID reuse, trade deduplication, and durable publication to external systems.

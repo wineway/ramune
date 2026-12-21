@@ -3,106 +3,92 @@
 #include <concepts>
 #include <optional>
 #include <ramune/core.hpp>
+#include <ramune/storage/memory.hpp>
+#include <type_traits>
 
 namespace ramune {
 
 // Backend ownership is local to a shard. Returning false from send is a
 // packet loss. Returning false from submit is a fatal durability failure.
 template <class T>
-concept Transport = requires(T& net, const message& m) {
+concept message_transport = requires(T& net, const message& m) {
     { net.send(m) } -> std::same_as<bool>;
 };
+
+template <class T>
+concept pollable_transport = message_transport<T> && requires(T& net, std::size_t budget) {
+    {
+        net.poll(budget, [](const message&) {})
+    } -> std::same_as<bool>;
+    { net.stop() } -> std::same_as<void>;
+    { net.idle() } -> std::same_as<bool>;
+};
+
 template <class S>
-concept Storage = requires(S& disk, const write& w) {
+concept log_storage = requires(S& disk, const write& w) {
     { disk.opened() } -> std::same_as<const recovery&>;
     { disk.submit(w) } -> std::same_as<bool>;
     { disk.poll() } -> std::same_as<std::optional<persisted>>;
     { disk.idle() } -> std::same_as<bool>;
 };
+
 template <class M>
-concept StateMachine =
+concept state_machine =
     requires(M& machine, number first, entries batch, std::span<output> results, bytes src) {
         { machine.apply(first, batch, results) } -> std::same_as<void>;
         { machine.save() } -> std::same_as<std::vector<std::byte>>;
         { machine.validate(src) } -> std::same_as<bool>;
         { machine.restore(src) } -> std::same_as<bool>;
     };
+
+// The codec is optional. A machine without it accepts opaque commands and
+// returns ramune::result directly.
+template <class M>
+concept typed_state_machine =
+    state_machine<M> && requires(const typename M::command_type& input, const output& data) {
+        { M::encode(input) } -> std::same_as<command>;
+        { M::decode_result(data) } -> std::same_as<typename M::result_type>;
+    };
+
+template <class Sink>
+concept result_sink = std::is_object_v<Sink> && !std::is_volatile_v<Sink> &&
+                      std::is_nothrow_invocable_v<Sink&, const result&>;
+
+using deadline = std::chrono::steady_clock::time_point;
+inline constexpr deadline no_deadline = deadline::max();
+
 template <class C>
-concept Clock = requires(C& time) {
-    { time() } -> std::convertible_to<number>;
+concept clock_source = requires(C& time) {
+    { time() } -> std::convertible_to<deadline>;
 };
+
 struct monotonic_clock {
-    number operator()() const noexcept {
-        using namespace std::chrono;
-        return static_cast<number>(
-            duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count());
-    }
+    [[nodiscard]] deadline operator()() const noexcept { return std::chrono::steady_clock::now(); }
+};
+
+struct timing {
+    std::chrono::microseconds heartbeat{40'000};
+    std::chrono::microseconds election{250'000};
+    number seed{}; // Use a nonzero value for deterministic tests.
+};
+
+struct group_stats {
+    number admitted{}, rejected{}, sends{}, dropped{}, writes{}, applied{}, timeouts{},
+        applied_before_local{};
 };
 
 struct null_machine {
     void apply(number, entries, std::span<output> results) noexcept {
-        for (auto& value : results)
+        for (auto& value : results) {
             value.size = 0;
+        }
     }
+
     std::vector<std::byte> save() const { return {}; }
+
     bool validate(bytes data) const noexcept { return data.empty(); }
+
     bool restore(bytes data) noexcept { return validate(data); }
 };
 
-// Used for tests and differential benchmarks. State survives reopening a
-// group over this object, never power loss of the process.
-class memory_storage {
-    recovery state_;
-    std::vector<persisted> completions_;
-    std::size_t head_{}, count_{};
-
-public:
-    explicit memory_storage(const options& opts, recovery initial = {})
-        : state_(std::move(initial)), completions_(opts.window + 1) {
-        state_.reserve(opts.capacity, opts.prefault);
-    }
-    const recovery& opened() const noexcept { return state_; }
-    bool idle() const noexcept { return !count_; }
-    bool submit(const write& w) {
-        if (count_ == completions_.size())
-            return false;
-        const auto start = state_.base ? state_.base->index : 0;
-        auto& log = state_.suffix;
-        switch (w.type) {
-        case operation::hard:
-            state_.state = w.state;
-            break;
-        case operation::replace:
-            if (w.id.first <= start || w.id.first > start + log.size())
-                return false;
-            log.resize(w.id.first - start - 1);
-            [[fallthrough]];
-        case operation::append:
-            if (w.id.first != start + log.size() + 1)
-                return false;
-            log.insert(log.end(), w.batch.begin(), w.batch.end());
-            break;
-        case operation::publish:
-        case operation::install:
-            if (w.retain_suffix) {
-                if (w.checkpoint->index < start || w.checkpoint->index > start + log.size())
-                    return false;
-                log.erase(log.begin(), log.begin() + std::ptrdiff_t(w.checkpoint->index - start));
-            } else
-                log.clear();
-            state_.base = w.checkpoint;
-            break;
-        }
-        completions_[(head_ + count_++) % completions_.size()] = {w.id, true};
-        return true;
-    }
-    std::optional<persisted> poll() noexcept {
-        if (!count_)
-            return {};
-        auto p = completions_[head_];
-        head_ = (head_ + 1) % completions_.size();
-        --count_;
-        return p;
-    }
-};
 } // namespace ramune

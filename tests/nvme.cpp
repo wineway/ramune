@@ -1,7 +1,7 @@
 #include "support/check.hpp"
 #include <iostream>
-#include <ramune/journal.hpp>
-#include <ramune/nvme.hpp>
+#include <ramune/storage/journal.hpp>
+#include <ramune/storage/nvme.hpp>
 #include <sched.h>
 #include <spdk/env.h>
 #include <spdk/nvme.h>

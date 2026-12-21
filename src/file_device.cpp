@@ -1,7 +1,7 @@
 #include <atomic>
 #include <cerrno>
 #include <fcntl.h>
-#include <ramune/device.hpp>
+#include <ramune/storage/device.hpp>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <system_error>

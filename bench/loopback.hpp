@@ -1,8 +1,8 @@
 #pragma once
 #include "workload.hpp"
-#include <ramune/loopback.hpp>
+#include <ramune/transport/loopback.hpp>
 #ifdef RAMUNE_BENCH_FABRIC
-#include <ramune/fabric.hpp>
+#include <ramune/transport/fabric.hpp>
 #endif
 
 namespace benchmark {

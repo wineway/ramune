@@ -61,7 +61,7 @@ struct counter {
 };
 struct fake_time {
     number* value;
-    number operator()() const { return *value; }
+    deadline operator()() const { return deadline{std::chrono::microseconds{*value}}; }
 };
 struct owner {
     network net;
@@ -119,7 +119,8 @@ void checkpoint_pressure() {
         CHECK(shadow.sum == expected && !prepared.matches(foreign));
         auto outstanding = g.propose(command("q"));
         if (iteration % 4 == 0) {
-            auto timeout = g.checkpoint(prepared, time + 1);
+            auto timeout =
+                g.checkpoint(prepared, fake_time{&time}() + std::chrono::microseconds{1});
             time += 2;
             g.poll();
             CHECK(timeout.get().code == status::unknown);
@@ -235,10 +236,25 @@ rt::task<void> run(owner& o, rt::scheduler& sched) {
         co_await rt::this_shard::yield();
     auto committed = co_await o.g.propose(command("abc"), wait_for::committed);
     CHECK(committed.code == status::ok && committed.index == 2);
-    auto applied = co_await o.g.propose(command("x"));
+    auto applied = co_await o.g.apply(command("x"));
     CHECK(applied.code == status::ok && applied.index == 3 && applied.value == output("x"));
-    auto other = co_await o.g2.propose(command("hello"));
+    auto other = co_await o.g2.submit(command("hello"));
     CHECK(other.code == status::ok && o.m2.sum == 5);
+    log_position old;
+    auto unsettled = o.g2.submit(command("write"), old);
+    CHECK(old == o.g2.protocol().last_position());
+    CHECK(o.g2.receive({2, 2, 1, rpc::vote, old.term.value + 1}) == status::ok);
+    // The new term still needs a durable write before handling proposals.
+    auto blocked = o.g2.submit(command("during barrier"));
+    const auto lost = co_await std::move(unsettled);
+    CHECK(lost.code == status::unknown && lost.position() == old);
+    CHECK((co_await std::move(blocked)).code == status::busy);
+    CHECK(o.g2.inspect().state == role::follower);
+    CHECK(o.g2.protocol().last_position() == old);
+    CHECK(!o.g2.cancel(old));
+    while (o.g2.inspect().barrier)
+        co_await rt::this_shard::yield();
+    CHECK((co_await o.g2.apply(command("lost"))).code == status::not_leader);
     auto read = co_await o.g.read_index();
     CHECK(read.code == status::ok && read.index == 3 && o.app.sum == 4);
     while (o.g.inspect().durable < 3)
@@ -252,19 +268,23 @@ rt::task<void> run(owner& o, rt::scheduler& sched) {
     CHECK(done.code == status::ok && o.g.inspect().snapshot == 3);
     std::array data{command("123"), command("456")};
     int count = 0;
-    completion cb{&count, [](void* ctx, const result& r) noexcept {
-                      if (r.code == status::ok)
-                          ++*static_cast<int*>(ctx);
-                  }};
-    std::array callbacks{cb, cb};
-    CHECK(o.g.propose_batch(data, callbacks) == status::ok);
+    auto on_result = [&](const result& r) noexcept {
+        if (r.code == status::ok)
+            ++count;
+    };
+    const std::array sinks{on_result, on_result};
+    CHECK(o.g.propose_batch(data, std::span{sinks}.first<1>()) == status::invalid);
+    CHECK(o.g.inspect().last == 3 && count == 0);
+    CHECK(o.g.propose_batch(data, std::span{sinks}) == status::ok);
     while (count < 2)
         co_await rt::this_shard::yield();
     CHECK(o.app.sum == 10);
-    auto detached = o.g.propose(command("q"));
-    CHECK(o.g.cancel(6));
+    log_position pending;
+    auto detached = o.g.submit(command("q"), pending);
+    CHECK(o.g.cancel(pending));
     CHECK((co_await std::move(detached)).code == status::unknown);
-    auto canceled = o.g.propose(command("z"), wait_for::applied, o.time + 1);
+    auto canceled = o.g.propose(command("z"), wait_for::applied,
+                                fake_time{&o.time}() + std::chrono::microseconds{1});
     o.time += 2;
     auto timeout = co_await std::move(canceled);
     CHECK(timeout.code == status::unknown);
@@ -276,7 +296,7 @@ rt::task<void> run(owner& o, rt::scheduler& sched) {
     CHECK((co_await std::move(outstanding)).code == status::unknown);
     co_await std::move(closed);
     CHECK(o.g.drained());
-    CHECK((co_await o.g.propose(command("closed"))).code == status::closed);
+    CHECK((co_await o.g.apply(command("closed"))).code == status::closed);
     co_return;
 }
 } // namespace
@@ -295,7 +315,8 @@ int main() {
         return pollers;
     };
     rt::scheduler scheduler(3, opts);
-    scheduler.submit(0, run(*instances[0], scheduler)).get();
+    scheduler.submit(0, [first = instances[0], &scheduler] { return run(*first, scheduler); })
+        .get();
     scheduler.shutdown();
     std::cout << "two groups on three okonomiyaki shards passed\n";
 }

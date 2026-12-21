@@ -2,10 +2,10 @@
 #include <charconv>
 #include <fstream>
 #include <iostream>
-#include <ramune/fabric.hpp>
+#include <ramune/adapters/mazesoba.hpp>
 #include <ramune/group.hpp>
-#include <ramune/mazesoba.hpp>
-#include <ramune/nvme.hpp>
+#include <ramune/storage/nvme.hpp>
+#include <ramune/transport/fabric.hpp>
 #include <sstream>
 #include <sys/resource.h>
 
@@ -24,7 +24,7 @@ inline number cpu(clockid_t who) {
     return number(ts.tv_sec) * 1'000'000'000 + number(ts.tv_nsec);
 }
 struct settings {
-    std::string workload = "null", transport = "memory", storage = "memory", raw;
+    std::string workload = "null", transport = "memory", storage = "memory", raw, api = "direct";
     number samples = 1000000, warmup = 50000, rate = 100000, orders = 100000;
     number wait_ns = 0, leader_delay_us = 0, follower_delay_us = 0, heartbeat_us = 500;
     bool reject = false;
@@ -61,6 +61,8 @@ struct settings {
             std::string value(argv[i]);
             if (key == "--workload")
                 workload = value;
+            else if (key == "--api")
+                api = value;
             else if (key == "--transport")
                 transport = value;
             else if (key == "--domain")
@@ -116,6 +118,10 @@ struct settings {
         if (transport != "memory" && transport != "tcp" && transport != "efa" &&
             transport != "efa-direct")
             throw std::invalid_argument("unknown provider");
+        if (api != "direct" && api != "apply" && api != "submit" && api != "apply_batch")
+            throw std::invalid_argument("api must be direct, apply, submit or apply_batch");
+        if ((api == "apply" || api == "submit") && wait_ns)
+            throw std::invalid_argument("a single request cannot wait to form a batch");
         if (workload != "null" && workload != "book" && workload != "sweep")
             throw std::invalid_argument("workload must be null, book or sweep");
         if (!samples || !orders || orders > 4000000 || samples > 5000000 || warmup > 5000000 ||
@@ -147,37 +153,40 @@ struct settings {
     book::config book_config() const {
         return {.max_orders = orders + 128, .dense_start = {998976}, .dense_width = 2048};
     }
-    static command resting(number id) {
+    static book::command resting(number id) {
         auto buy = id % 2 == 0;
         auto price = buy ? 999900 - (id / 2) % 512 : 1000100 + (id / 2) % 512;
-        return engine::encode(book::limit_order{
-            {id}, buy ? mazesoba::side::buy : mazesoba::side::sell, {price}, {1}});
+        return book::limit_order{
+            {id}, buy ? mazesoba::side::buy : mazesoba::side::sell, {price}, {1}};
     }
-    command make(number i) const {
-        if (workload == "null") {
-            command c;
-            c.size = 32;
-            std::memcpy(c.data.data(), &i, sizeof(i));
-            return c;
-        }
+    book::command order(number i) const {
         if (workload == "sweep") {
             auto leg = i % 9;
-            return engine::encode(
-                book::limit_order{{orders + leg + 1},
-                                  leg == 8 ? mazesoba::side::buy : mazesoba::side::sell,
-                                  {1'000'000 + std::min<number>(leg, 7)},
-                                  {leg == 8 ? 8u : 1u}});
+            return book::limit_order{{orders + leg + 1},
+                                     leg == 8 ? mazesoba::side::buy : mazesoba::side::sell,
+                                     {1'000'000 + std::min<number>(leg, 7)},
+                                     {leg == 8 ? 8u : 1u}};
         }
         auto id = (i / 2 * 104729) % orders + 1;
-        if (i % 10 < 6)
-            return i % 2 ? resting(id) : engine::encode(mazesoba::cancel_order{{id}});
+        if (i % 10 < 6) {
+            if (i % 2)
+                return resting(id);
+            return mazesoba::cancel_order{{id}};
+        }
         if (i % 10 == 9)
-            return engine::encode(mazesoba::cancel_order{{orders + 3}});
-        return engine::encode(
-            book::limit_order{{orders + 1 + i % 10 - 6},
-                              i % 10 == 6 ? mazesoba::side::sell : mazesoba::side::buy,
-                              {1'000'000},
-                              {1}});
+            return mazesoba::cancel_order{{orders + 3}};
+        return book::limit_order{{orders + 1 + i % 10 - 6},
+                                 i % 10 == 6 ? mazesoba::side::sell : mazesoba::side::buy,
+                                 {1'000'000},
+                                 {1}};
+    }
+    command make(number i) const {
+        if (workload != "null")
+            return engine::encode(order(i));
+        command c;
+        c.size = 32;
+        std::memcpy(c.data.data(), &i, sizeof(i));
+        return c;
     }
     image initial() const {
         auto s = std::make_shared<snapshot>(1, 1, configuration{group.initial}, 0);
@@ -188,7 +197,7 @@ struct settings {
             for (number i = 1; i <= orders;) {
                 auto n = std::min<number>(64, orders + 1 - i);
                 for (number j = 0; j < n; ++j)
-                    batch[j] = {1, kind::data, {}, resting(i + j)};
+                    batch[j] = {1, kind::data, {}, engine::encode(resting(i + j))};
                 app.apply(i, entries(batch).first(n), std::span(out).first(n));
                 for (auto& reply : std::span(out).first(n))
                     if (engine::decode_result(reply).code != mazesoba::status::accepted)
@@ -207,10 +216,11 @@ struct load {
     struct sample {
         load* owner{};
         number due{}, submit{}, finish{};
+
+        void operator()(const result& reply) noexcept;
     };
     const settings& cfg;
     std::vector<sample> data;
-    std::vector<completion> callbacks;
     std::vector<command> commands;
     number begin{}, end{}, thread_cpu{}, process_cpu{}, issued{}, accepted{}, completed{}, failed{},
         rejects{}, blocked{}, batches{}, app_errors{}, fills{}, start_index{};
@@ -218,6 +228,8 @@ struct load {
     // occur only after measurement has stopped.
     fabric_stats before_net{}, after_net{};
     nvme_stats before_disk{}, after_disk{};
+    rt::frame_pool_stats before_frames{}, after_frames{};
+    rt::transport_stats before_runtime{}, after_runtime{};
     std::string provider, domain, fabric;
     std::size_t packet{}, inject{}, block{};
     bool registered{};
@@ -241,30 +253,11 @@ struct load {
             throw std::runtime_error("getrusage");
         return info;
     }
-    bool warming = true, finished = false;
+    bool warming = true, finished = false, stopping = false;
+    const bool direct;
     explicit load(const settings& c)
-        : cfg(c), data(std::max(c.samples, c.warmup)), callbacks(c.group.batch),
-          commands(c.group.batch) {}
-    static void callback(void* p, const result& r) noexcept {
-        auto& record = *static_cast<sample*>(p);
-        auto& self = *record.owner;
-        record.finish = now();
-        ++self.completed;
-        if (r.code != status::ok) {
-            ++self.failed;
-            return;
-        }
-        if (self.cfg.workload != "null") {
-            if (r.value.size != 17) {
-                ++self.failed;
-                return;
-            }
-            auto x = engine::decode_result(r.value);
-            self.app_errors +=
-                x.code != mazesoba::status::accepted && x.code != mazesoba::status::cancelled;
-            self.fills += x.filled.value;
-        }
-    }
+        : cfg(c), data(std::max(c.samples, c.warmup)), commands(c.group.batch),
+          direct(c.api == "direct") {}
     void start(bool warm, number index) {
         warming = warm;
         start_index = index;
@@ -272,6 +265,8 @@ struct load {
             0;
         usage = stats(RUSAGE_SELF);
         leader = stats(RUSAGE_THREAD);
+        before_frames = rt::this_shard::frame_stats();
+        before_runtime = rt::this_shard::transport();
         process_cpu = cpu(CLOCK_PROCESS_CPUTIME_ID);
         thread_cpu = cpu(CLOCK_THREAD_CPUTIME_ID);
         begin = now();
@@ -297,6 +292,8 @@ struct load {
                 end = now();
                 thread_cpu = cpu(CLOCK_THREAD_CPUTIME_ID) - thread_cpu;
                 process_cpu = cpu(CLOCK_PROCESS_CPUTIME_ID) - process_cpu;
+                after_frames = rt::this_shard::frame_stats();
+                after_runtime = rt::this_shard::transport();
                 auto process = stats(RUSAGE_SELF);
                 auto thread = stats(RUSAGE_THREAD);
                 usage.ru_minflt = process.ru_minflt - usage.ru_minflt;
@@ -307,25 +304,39 @@ struct load {
             }
             return;
         }
-        const auto time = now();
-        if (time < due(issued, time))
+        if (!direct)
             return;
-        auto limit = std::min<number>(cfg.group.batch, count - issued);
-        number n = 1;
-        while (n < limit && due(issued + n, time) <= time)
-            ++n;
-        if (n < limit && time - due(issued, time) < cfg.wait_ns)
+        const auto time = now();
+        const auto n = ready(time, cfg.group.batch);
+        if (!n)
             return;
         for (number i = 0; i < n; ++i) {
             auto& s = data[issued + i];
             s = {this, due(issued + i, time), 0, 0};
-            callbacks[i] = {&s, callback};
             commands[i] = cfg.make(issued + i + (warming ? 0 : cfg.warmup));
         }
         auto enter = now();
         for (number i = 0; i < n; ++i)
             data[issued + i].submit = enter;
-        auto code = g.propose_batch(std::span(commands).first(n), std::span(callbacks).first(n));
+        auto code =
+            g.propose_batch(std::span(commands).first(n), std::span(data).subspan(issued, n));
+        account(code, n);
+    }
+
+    [[nodiscard]] number ready(number time, number limit) const {
+        const auto count = warming ? cfg.warmup : cfg.samples;
+        if (issued == count || time < due(issued, time))
+            return 0;
+        limit = std::min(limit, count - issued);
+        number n = 1;
+        while (n < limit && due(issued + n, time) <= time)
+            ++n;
+        if (n < limit && time - due(issued, time) < cfg.wait_ns)
+            return 0;
+        return n;
+    }
+
+    void account(status code, number n) {
         if (code == status::busy) {
             ++blocked;
             if (!cfg.reject)
@@ -339,6 +350,87 @@ struct load {
         }
         issued += n;
     }
+    void record(const book::apply_result& x) noexcept {
+        app_errors += x.code != mazesoba::status::accepted && x.code != mazesoba::status::cancelled;
+        fills += x.filled.value;
+    }
+
+    // One outstanding call on the leader. The timestamp includes the wakeup
+    // and caller resumption. All entries in a batch become visible together.
+    template <class Group>
+    rt::task<void> requests(Group& g) {
+        const bool batch = cfg.api == "apply_batch";
+        const bool eager = cfg.api == "submit";
+        const auto limit = batch ? cfg.group.batch : 1;
+        std::vector<typename Group::command_type> input(limit);
+        std::vector<typename Group::reply_type> replies(limit);
+        while (!finished && !stopping) {
+            const auto time = now();
+            const auto n = begin ? ready(time, limit) : 0;
+            if (!n) {
+                co_await rt::this_shard::yield();
+                continue;
+            }
+            for (number i = 0; i < n; ++i) {
+                const auto index = issued + i + (warming ? 0 : cfg.warmup);
+                if constexpr (std::same_as<typename Group::command_type, command>)
+                    input[i] = cfg.make(index);
+                else
+                    input[i] = cfg.order(index);
+            }
+            status code = status::ok;
+            const auto enter = now();
+            if (batch)
+                code =
+                    co_await g.apply_batch(std::span(input).first(n), std::span(replies).first(n));
+            else if (eager)
+                replies[0] = co_await g.submit(input[0]);
+            else
+                replies[0] = co_await g.apply(input[0]);
+            const auto returned = now();
+            if (!batch) {
+                if constexpr (std::same_as<typename Group::reply_type, result>)
+                    code = replies[0].code;
+                else if (!replies[0].result)
+                    code = replies[0].result.error();
+            }
+            for (number i = 0; i < n; ++i) {
+                auto& s = data[issued + i];
+                s = {this, due(issued + i, time), enter, 0};
+                if (code != status::ok)
+                    continue;
+                s.finish = returned;
+                if constexpr (std::same_as<typename Group::reply_type, result>) {
+                    if (replies[i].code != status::ok)
+                        throw std::runtime_error("accepted request failed");
+                } else {
+                    record(replies[i].result.value());
+                }
+                ++completed;
+            }
+            account(code, n);
+            if (code == status::busy)
+                co_await rt::this_shard::yield();
+        }
+    }
+
     void report(number drops, number remote, number max_lag) const;
 };
+
+inline void load::sample::operator()(const result& r) noexcept {
+    auto& self = *owner;
+    finish = now();
+    ++self.completed;
+    if (r.code != status::ok) {
+        ++self.failed;
+        return;
+    }
+    if (self.cfg.workload != "null") {
+        if (r.value.size != 17) {
+            ++self.failed;
+            return;
+        }
+        self.record(engine::decode_result(r.value));
+    }
+}
 } // namespace benchmark

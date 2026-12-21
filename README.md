@@ -2,7 +2,7 @@
 
 Ramune is a C++26 Raft framework built on [okonomiyaki](https://github.com/wineway/okonomiyaki). Its primary performance target is P99.9 latency from command submission to the application result in a single hot group with three replicas. The deterministic core runs independently of clocks, randomness, networking, and storage. You can drive it directly or use the poller on each shard.
 
-**When a write succeeds.** By default, `propose` returns a result once a durable quorum has committed a current-term entry covering the command and the state machine has applied the command in order. In a three-replica group, both followers can form that quorum. The leader can return an in-memory result while its local write-ahead log (WAL) is still catching up. Its local durable prefix limits how far it can checkpoint and reclaim log space. Recovery assumes the original media survive and devices honor their durability guarantees. The in-memory backend is for testing and benchmarking only.
+**When a write succeeds.** `co_await group.apply(cmd)` returns an application result once a durable quorum has committed a current-term entry covering the command and the state machine has applied the command in order. In a three-replica group, both followers can form that quorum. The leader can return an in-memory result while its local write-ahead log (WAL) is still catching up. Its local durable prefix limits how far it can checkpoint and reclaim log space. Recovery assumes the original media survive and devices honor their durability guarantees. The in-memory backend is for testing and benchmarking only.
 
 **Responsibilities.** Ramune provides elections, pre-voting, pipelined replication, checkpoints, snapshot installation, online membership changes, ReadIndex, a [mazesoba](https://github.com/wineway/mazesoba) adapter, libfabric RDM transport, and an SPDK NVMe driver. Applications own request deduplication, retries, trade publication, and other external side effects. They must schedule checkpoints before the log fills up. Deployments manage node identities, address exchange, and fencing of old processes.
 
@@ -41,24 +41,37 @@ Add Ramune as a CMake subdirectory. Link `ramune::runtime` for the group driver 
 | `ramune::core` | `core::step(event, effects)`, log ring, and membership configuration | Always built |
 | `ramune::runtime` | Per-group driver, polling, and checkpoints on okonomiyaki | `RAMUNE_RUNTIME` |
 | `ramune::io` | Binary codecs, `journal<Device>`, and file device | Always built |
-| `ramune::mazesoba` | Single-instrument order book and trade callbacks | `RAMUNE_MAZESOBA` |
+| `ramune::mazesoba` | Single-instrument order book, typed commands, results, and trade sinks | `RAMUNE_MAZESOBA` |
 | `ramune::fabric` | RDM transport | `RAMUNE_FABRIC` |
 | `ramune::nvme` | NVMe queue pair | `RAMUNE_SPDK` |
 
-Submit commands on the shard that owns the group. `result.code` reports the framework status and `result.value` holds the application result. The state machine can successfully apply a command that the order book rejects.
+Call the [group](include/ramune/group.hpp) on its owning shard. A [mazesoba adapter](include/ramune/adapters/mazesoba.hpp) accepts the book's own command types. It handles the byte encoding and decodes the application result. A successfully replicated order can still have a business outcome such as `duplicate_id`.
 
 ```cpp
 using book = mazesoba::order_book<2, 3>;
-using app = ramune::book_machine<book>;
-auto cmd = app::encode(book::limit_order{{1}, mazesoba::side::sell, {1234}, {1000}});
-auto r = co_await group.propose(cmd);
-if (r.code == ramune::status::ok) {
-    auto business_result = app::decode_result(r.value);
-    // Consume the result on this shard.
+using namespace std::chrono_literals;
+
+// Inside an okonomiyaki task with a group over ramune::book_machine<book>.
+const book::limit_order offer{{1}, mazesoba::side::sell, {1234}, {1000}};
+const auto until = std::chrono::steady_clock::now() + 3s;
+const auto reply = co_await orders.apply(offer, until);
+if (reply.result) {
+    // reply.result->code is a mazesoba::status.
+    // reply.position identifies the replicated entry.
+} else {
+    // reply.result.error() is a ramune::status.
 }
 ```
 
-For high request rates, `propose_batch` accepts spans of commands and direct callbacks. Waiters can specify an absolute deadline in microseconds. If the deadline expires or the leader steps down after admission, the waiter receives `unknown` and the command may still commit. `wait_for::committed` completes at commit, before an application result is guaranteed to be available. See the [protocol and application contract](docs/protocol.md) for details.
+| Use | Start and ownership |
+| --- | --- |
+| `co_await orders.apply(offer, until)` | A lazy task owns one command and its reply. Discarding the unstarted task leaves the log unchanged. |
+| `auto pending = orders.submit(offer, until)` | Starts immediately. Await the independent future with `co_await std::move(pending)`. Dropping it leaves the write in flight. |
+| `co_await orders.apply_batch(input, replies, until)` | One task borrows both spans through completion. Check admission first, then each reply in order. |
+| `group.propose(bytes, mode, until)` | The byte API exposes commit-only and applied acknowledgments. |
+| `group.propose_batch(values, sinks)` | An eager bulk path delivers each raw result to a borrowed, nonblocking `noexcept` callable. |
+
+A deadline is an absolute `steady_clock` time point. If it expires after admission, the caller may receive `unknown` even when the command subsequently commits. The [application contract](docs/protocol.md#application-api) covers lifetimes, cancellation, and migration. [TODO.md](TODO.md) tracks the remaining runtime support for allocation-free local wakeups.
 
 ## Test, benchmark, and verify
 
@@ -66,7 +79,7 @@ For high request rates, `propose_batch` accepts spans of commands and direct cal
 cmake --preset release
 cmake --build --preset release -j 4
 ctest --preset release
-build/release/ramune_bench --workload book --orders 100000 --samples 1000000 --rate 200000
+build/release/ramune_bench --api apply --workload book --orders 100000 --samples 1000000 --rate 200000
 ```
 
 Run the formal checks separately.

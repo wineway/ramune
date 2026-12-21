@@ -4,9 +4,9 @@
 #include <iostream>
 #include <ramune/checkpoint.hpp>
 #include <ramune/codec.hpp>
-#include <ramune/fabric.hpp>
-#include <ramune/journal.hpp>
 #include <ramune/shard.hpp>
+#include <ramune/storage/journal.hpp>
+#include <ramune/transport/fabric.hpp>
 #include <sstream>
 
 namespace {
@@ -79,7 +79,7 @@ struct node {
         std::ostringstream reply;
         std::string verb;
         in >> verb;
-        auto until = monotonic_clock{}() + 4'000'000;
+        auto until = monotonic_clock{}() + std::chrono::seconds{4};
         number x{}, y{};
         result r{};
         if (verb == "address")
@@ -115,7 +115,7 @@ struct node {
             w.integer(x);
             w.integer(y);
             c.size = 16;
-            r = co_await instance.propose(c, wait_for::applied, until);
+            r = co_await instance.apply(c, until);
         } else if (verb == "read" && in >> x && x < machine.values.size()) {
             r = co_await instance.read_index(until);
             if (r.code == status::ok) {
@@ -163,9 +163,9 @@ int main(int argc, char** argv) try {
         f.source = "127.0.0.1";
         f.service = "0";
     }
-    timing t{.heartbeat_us = 10000};
+    timing t{.heartbeat = std::chrono::milliseconds{10}};
     if (argc == 6)
-        t.election_us = std::stoull(argv[5]);
+        t.election = std::chrono::microseconds{std::stoll(argv[5])};
     node* active{};
     rt::scheduler_options sched;
     sched.make_pollers = [&](std::size_t) {
@@ -179,7 +179,13 @@ int main(int argc, char** argv) try {
     };
     rt::scheduler scheduler(1, sched);
     auto run = [&](std::string input) {
-        std::cout << scheduler.submit(0, active->run(std::move(input))).get() << std::endl;
+        std::cout << scheduler
+                         .submit(0,
+                                 [active, line = std::move(input)]() mutable {
+                                     return active->run(std::move(line));
+                                 })
+                         .get()
+                  << std::endl;
     };
     run("address");
     std::string line;

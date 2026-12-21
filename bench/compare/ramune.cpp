@@ -32,7 +32,7 @@ struct app : null_machine {
     }
 };
 struct frozen {
-    number operator()() const { return 0; }
+    deadline operator()() const { return {}; }
 };
 struct node {
     memory_storage store;
@@ -71,7 +71,7 @@ int main(int argc, char** argv) {
     drain();
     comparison::require(leader.inspect().state == role::leader);
     comparison::measure(argc, argv, "Ramune", [&](int id) {
-        auto future = leader.propose(command(std::as_bytes(std::span{&id, 1})));
+        auto future = leader.submit(command(std::as_bytes(std::span{&id, 1})));
         drain();
         auto r = future.get();
         comparison::require(r.code == status::ok && nodes[0]->machine.values.back() == id);

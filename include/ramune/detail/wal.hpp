@@ -1,6 +1,6 @@
 #pragma once
 #include <ramune/codec.hpp>
-#include <ramune/device.hpp>
+#include <ramune/storage/device.hpp>
 
 namespace ramune::detail {
 using buffer = std::vector<std::byte>;
