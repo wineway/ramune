@@ -24,6 +24,17 @@ add_library(ramune::core ALIAS ramune_core)
 target_include_directories(ramune_core PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>")
 target_compile_features(ramune_core PUBLIC cxx_std_26)
 ramune_warnings(ramune_core)
+if(PROJECT_IS_TOP_LEVEL)
+    set_property(TARGET ramune_core PROPERTY EXPORT_COMPILE_COMMANDS ON)
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_Interpreter_FOUND)
+        add_custom_target(verify-source
+            COMMAND Python3::Interpreter "${PROJECT_SOURCE_DIR}/scripts/verify_source.py"
+                --build "${PROJECT_BINARY_DIR}"
+            DEPENDS ramune_core
+            WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" USES_TERMINAL VERBATIM)
+    endif()
+endif()
 
 find_package(ZLIB REQUIRED)
 find_package(Threads REQUIRED)

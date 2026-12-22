@@ -78,6 +78,16 @@ Complete(id,ok) ==
           THEN /\ (ok => id=saved)
                /\ IF ok THEN Release ELSE Fence
           ELSE UNCHANGED vars
+
+\* Shared postcondition for the barrier substep of a completion. The
+\* enclosing handler may subsequently start another write or election.
+TicketOutcome(id,ok) ==
+    /\ (mode#Submitted \/ id#serial => UNCHANGED vars)
+    /\ (mode=Submitted /\ id=serial /\ ~ok => failed' /\ UNCHANGED observer)
+    /\ (mode=Submitted /\ mode'=Open =>
+          ok /\ id=serial /\ id=saved /\ busy=0 /\
+          pending=stable /\ proposed=choice /\ owed'=Quiet)
+
 Restart ==
     /\ mode'=Open /\ busy'=0 /\ owed'=Quiet /\ failed'=FALSE /\ failed' \in BOOLEAN
     /\ pending'=stable /\ proposed'=choice

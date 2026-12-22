@@ -7,12 +7,8 @@ R == INSTANCE Round WITH K <- 1
 
 THEOREM TicketDiscipline ==
     ASSUME Inv, NEW id, NEW ok \in BOOLEAN, Complete(id,ok)
-    PROVE /\ (mode#Submitted \/ id#serial => UNCHANGED vars)
-          /\ (mode=Submitted /\ id=serial /\ ~ok => failed' /\ UNCHANGED observer)
-          /\ (mode=Submitted /\ mode'=Open =>
-                ok /\ id=serial /\ id=saved /\ busy=0 /\
-                pending=stable /\ proposed=choice /\ owed'=Quiet)
-    BY SMT DEF Inv, Complete, Matches, Release, Fence, vars, device, hard, observer, Record,
+    PROVE TicketOutcome(id,ok)
+    BY SMT DEF TicketOutcome, Inv, Complete, Matches, Release, Fence, vars, device, hard, observer, Record,
                Open, Submitted, Quiet
 
 THEOREM Response ==
@@ -35,7 +31,7 @@ THEOREM Callback ==
     ASSUME Params, Inv, NEW id, NEW ok \in BOOLEAN, Complete(id,ok)
     PROVE Inv' /\ [R!Next]_R!vars
 <1>1. CASE mode#Submitted \/ id#serial
-    <2>1. UNCHANGED vars BY <1>1, TicketDiscipline
+    <2>1. UNCHANGED vars BY <1>1, TicketDiscipline DEF TicketOutcome
     <2> QED BY <2>1 DEF vars, Inv, device, hard, observer, R!vars
 <1>2. CASE mode=Submitted /\ id=serial /\ ~ok
     <2>1. Fence BY <1>2 DEF Complete, Matches
@@ -66,7 +62,7 @@ THEOREM Step ==
 <1>4. CASE Begin \/ Cancel \/ Receive
     <2>1. Inv' BY <1>4, SMT DEF Begin, Cancel, Receive, Inv, device, hard
     <2>2. R!Begin \/ R!Invalidate \/ R!Receive(T,1)
-          BY <1>4, SMT DEF Begin, Cancel, Receive, R!Begin, R!Invalidate, R!Receive, hard, Inv
+          BY <1>4, SMT DEF Begin, Cancel, Receive, R!Begin, R!Invalidate, R!Receive, R!Counts, hard, Inv
     <2>3. T \in Nat BY DEF Params
     <2> QED BY <2>1,<2>2,<2>3 DEF R!Next
 <1>5. CASE \E r \in Quiet..Retry : Immediate(r)

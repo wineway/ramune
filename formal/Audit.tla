@@ -45,13 +45,12 @@ vi == [c \in cs |-> [n \in ids |-> wins[c].vi[n]]]
 Rows == data.reads
 \* Tuple indexes in captured logs start at one. The symbol for a slot
 \* must always denote the same data as the originating leader's slot.
-LogContents == \A c \in cs : \A i \in 1..tips[c] :
-                  wins[c].log[i]=wins[authors[c][i]].log[i]
 C == INSTANCE ConfigurationHistory WITH E<-cs, D<-ds, Term<-terms, Order<-events,
       Tail<-tails, Tip<-tips, W<-authors, Owner<-owners, Pos<-positions,
       Cap<-caps, Genesis<-mask(7), After<-dest, Family<-families,
       Previous<-prev, Votes<-votes, Grant<-ledger, Acks<-acks, VT<-vt, VI<-vi,
       CfgIndex<-latest
+LogContents == C!LogContents([c \in cs |-> wins[c].log])
 R(r) == INSTANCE ReadContract WITH E<-cs, D<-ds, Term<-terms, Order<-events,
       Tail<-tails, Tip<-tips, W<-authors, Owner<-owners, Pos<-positions,
       Cap<-caps, Genesis<-mask(7), After<-dest, Family<-families,

@@ -193,6 +193,45 @@ void replace_joint_suffix() {
     CHECK(r.inspect().config_index == 2 && r.inspect().durable == 2);
 }
 
+void snapshot_boundary() {
+    const std::vector suffix{entry{1, kind::noop}, entry{2, kind::data, {}, command("prior")},
+                             entry{2, kind::joint, {7, 3}},
+                             entry{2, kind::data, {}, command("retained")}};
+    for (const bool keep : {true, false}) {
+        core r({.self = 2, .capacity = 16, .window = 8, .batch = 4}, {{3, 1}, {}, suffix});
+        effects e;
+        const auto boundary = std::make_shared<snapshot>(2, keep ? 2 : 3, configuration{7}, 0);
+        message install{1, 1, 2, rpc::install, 3, 41, 2, boundary->term, 2, {}, boundary};
+        if (keep) {
+            // Equal terms also require the same configuration origin.
+            auto other = install;
+            other.checkpoint = std::make_shared<snapshot>(2, 2, configuration{7}, 1);
+            CHECK(r.step(other, e) == status::ok);
+            CHECK(!e.io.id.serial && e.sends.empty() && !r.inspect().barrier);
+        }
+        CHECK(r.step(install, e) == status::ok);
+        CHECK(e.io.type == operation::install && e.io.retain_suffix == keep);
+        CHECK(e.io.checkpoint == boundary && !e.restore && e.sends.empty());
+        CHECK(r.inspect().barrier && !r.inspect().applied);
+        CHECK(r.step(persisted{e.io.id}, e) == status::ok);
+        const auto p = r.inspect();
+        CHECK(p.applied == 2 && p.commit == 2 && p.snapshot == 2 && !p.barrier);
+        CHECK(e.restore == boundary && e.sends.size() == 1 && !e.apply.first);
+        CHECK(e.sends.front().type == rpc::ack && e.sends.front().seq == install.seq);
+        CHECK(e.sends.front().index == 2);
+        if (keep) {
+            CHECK(p.last == 4 && p.durable == 4 && p.config_index == 3);
+            CHECK(p.config == (configuration{7, 3}));
+            CHECK(r.step(message{1, 1, 2, rpc::append, 3, 42, 4, 2, 4}, e) == status::ok);
+            CHECK(e.apply.first == 3 && e.apply.last() == 4);
+            CHECK(e.apply.batch[0] == suffix[2] && e.apply.batch[1] == suffix[3]);
+        } else {
+            CHECK(p.last == 2 && p.durable == 2 && !p.config_index);
+            CHECK(p.config == configuration{7});
+        }
+    }
+}
+
 void long_recovery() {
     options o{.capacity = 32, .window = 3, .batch = 2, .apply_budget = 2};
     recovery recovered{{1, 1}, {}, std::vector<entry>(22, entry{1})};
@@ -358,6 +397,61 @@ void membership_admission() {
     CHECK(r.step(reconfigure{7}, e) == status::busy);
     CHECK(r.step(proposals{data}, e) == status::ok);
 }
+void commit_joint_and_start_final() {
+    core r({.initial = 1, .capacity = 16, .window = 8, .batch = 4});
+    effects e;
+    CHECK(r.step(campaign{}, e) == status::ok);
+    CHECK(r.step(persisted{e.io.id}, e) == status::ok);
+    CHECK(r.step(persisted{e.io.id}, e) == status::ok);
+    CHECK(r.step(executed{1}, e) == status::ok);
+    CHECK(r.step(reconfigure{3}, e) == status::ok);
+    CHECK(e.sends.size() == 1 && e.sends.front().to == 2);
+    const auto learner = e.sends.front().seq;
+    CHECK(r.step(message{1, 2, 1, rpc::ack, 1, learner, 1}, e) == status::ok);
+    CHECK(e.io.batch.size() == 1 && e.io.batch.front().type == kind::joint);
+    CHECK(r.step(persisted{e.io.id}, e) == status::ok);
+    CHECK(r.inspect().commit == 1 && r.inspect().durable == 2);
+    CHECK(e.sends.size() == 1 && e.sends.front().index == 1);
+    const auto joint = e.sends.front().seq;
+    CHECK(r.step(read_request{}, e) == status::ok);
+    const auto round = r.read_round();
+    CHECK(round && !e.readable.round);
+
+    // One ACK accounts for a direct decision, a new configuration, a
+    // fresh exclusive write and invalidation of the old read round.
+    CHECK(r.step(message{1, 2, 1, rpc::ack, 1, joint, 2}, e) == status::ok);
+    const auto p = r.inspect();
+    CHECK(p.commit == 2 && p.durable == 2 && p.last == 3 && p.config_index == 3);
+    CHECK(p.barrier && p.config == configuration{3});
+    CHECK(e.io.id.first == 3 && e.io.type == operation::append);
+    CHECK(e.io.batch.size() == 1 && e.io.batch.front().type == kind::final);
+    CHECK(!r.read_round() && !e.readable.round && !e.apply.first);
+    CHECK(r.step(persisted{e.io.id}, e) == status::ok);
+    CHECK(e.apply.first == 2 && e.apply.last() == 2);
+    CHECK(r.step(message{1, 2, 1, rpc::confirmed, 1, round}, e) == status::ok);
+    CHECK(!e.readable.round);
+}
+
+void indexed_application() {
+    core r({.initial = 1, .capacity = 16, .window = 8, .batch = 4, .apply_budget = 1});
+    effects e;
+    CHECK(r.step(campaign{}, e) == status::ok);
+    CHECK(r.step(persisted{e.io.id}, e) == status::ok);
+    CHECK(r.step(persisted{e.io.id}, e) == status::ok);
+    CHECK(r.step(executed{1}, e) == status::ok);
+    std::array commands{command("a"), command("b"), command("c")};
+    CHECK(r.step(proposals{commands}, e) == status::ok);
+    CHECK(r.step(persisted{e.io.id}, e) == status::ok);
+    for (number k = 2; k <= 4; ++k) {
+        CHECK(r.inspect().commit == 4 && r.inspect().applied == k - 1);
+        CHECK(e.apply.first == k && e.apply.last() == k);
+        CHECK(e.apply.batch.front().value == commands[k - 2]);
+        CHECK(r.step(executed{k}, e) == status::ok);
+        CHECK(r.inspect().applied == k && r.inspect().commit == 4);
+    }
+    CHECK(!e.apply.first && r.idle());
+}
+
 void out_of_order_persistence() {
     std::array<unsigned, 3> order{0, 1, 2};
     do {
@@ -443,6 +537,9 @@ int main() {
     leadership_transitions();
     same_term_leader_contact();
     membership_admission();
+    commit_joint_and_start_final();
+    indexed_application();
+    snapshot_boundary();
     long_recovery();
     std::cout << "protocol checks passed\n";
 }

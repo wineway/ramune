@@ -91,8 +91,17 @@ cmake --build --preset release --target verify
 
 The installer writes only to `build/deps` and requires Linux x86-64, curl, and Java. The `verify` target runs TLAPS, TLC, deterministic C++ trace replay, and negative controls. The release preset includes driver shutdown and failure traces. The core preset skips the C++ driver fixture. To use existing installations, set `TLAPM` and `TLA2TOOLS`.
 
+Run the independent [source proof](docs/source-proof.md) with Clang 21, Java 21 and Rocq/Coq 8.20.1. The local installer targets Ubuntu 26.04 on x86-64.
+
+```bash
+scripts/install_source.sh
+cmake --build --preset release --target verify-source
+```
+
+The source theorem covers finite group executions of the deterministic core under the caller and storage contracts. It checks translations of the production C++26 functions and TLA+ definitions. The [trust boundary](docs/source-proof.md#trust-boundary) includes those translations, library contracts and ownership assumptions.
+
 - [Protocol and application contract](docs/protocol.md) covers event lifetimes, the write path, read semantics, membership changes, recovery, and backpressure.
-- [Formal verification](docs/formal.md) describes the protocol theorems and [how the state machines refine their contracts](docs/formal.md#state-machine-refinement). Finite C++ traces check the correspondence with the implementation.
+- [Formal verification](docs/formal.md) describes the protocol theorems, [state machine refinement](docs/formal.md#state-machine-refinement), bounded exploration and finite trace checks.
 - [I/O and integration tests](docs/io.md) explains how to run the process tests, configure EFA and SPDK, and verify the drivers with a loopback target and PCI disabled.
 - [Performance results and reproduction](docs/performance.md) separates submission latency, arrival latency, throughput, overload, and fault injection. The local measurements do not cover physical EFA hardware or power cuts.
 

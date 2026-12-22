@@ -17,11 +17,14 @@ Ack(s,durable) == /\ s \in sent /\ Through[s]<=durable
                   /\ replies'=replies \cup {s}
                   /\ evidence'=evidence \cup {k \in 0..durable : k=Through[s]}
                   /\ UNCHANGED <<active,sent,matched>>
+Correlated(t,current,live,endpoint,k) == t=current /\ live /\ endpoint=k
+AfterAck(old,k) == IF k>old THEN k ELSE old
+Outstanding(endpoint,k) == endpoint>k
 Receive(t,s,k) ==
     /\ (t=T => s \in replies)
-    /\ IF t=T /\ s \in active /\ Through[s]=k
-        THEN /\ matched'=IF k>matched THEN k ELSE matched
-             /\ active'={x \in active : Through[x]>k}
+    /\ IF Correlated(t,T,s \in active,Through[s],k)
+        THEN /\ matched'=AfterAck(matched,k)
+             /\ active'={x \in active : Outstanding(Through[x],k)}
         ELSE UNCHANGED <<matched,active>>
     /\ UNCHANGED <<sent,replies,evidence>>
 Next == \/ \E s \in Nat : Issue(s)
@@ -50,7 +53,8 @@ THEOREM Step ==
     <2>1. PICK t,s,k \in Nat : Receive(t,s,k) BY <1>4
     <2>2. t=T /\ k=Through[s] => Evidence(k) BY <2>1, SMT DEF Inv, Receive, Evidence
     <2>3. active' \subseteq active BY <2>1, SMT DEF Receive
-    <2>4. matched'=matched \/ (matched'=k /\ Evidence(k)) BY <2>1,<2>2, SMT DEF Receive
+    <2>4. matched'=matched \/ (matched'=k /\ Evidence(k))
+        BY <2>1,<2>2, SMT DEF Receive, Correlated, AfterAck
     <2>5. UNCHANGED <<sent,replies,evidence>> BY <2>1 DEF Receive
     <2> QED BY <2>1,<2>3,<2>4,<2>5, SMT DEF Inv, Evidence
 <1> QED BY <1>1,<1>2,<1>3,<1>4 DEF Next

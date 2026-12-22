@@ -24,3 +24,14 @@ when its producer and consumer run on the same shard. A batch shares one signal.
   single commands and batches on three replicas. Exercise timeout, leader
   loss, stale term/index, dropped tasks, shutdown and adapter failure with
   the existing reference implementation.
+
+## Discharge the source proof assumptions
+
+- [ ] Prove that the [driver](include/ramune/detail/driver.hpp) implements
+  the [core caller contract](docs/protocol.md#driving-the-core-directly).
+  Include view lifetimes, application completion, restore before ACK,
+  one submission per emitted write, cancellation and shutdown.
+- [ ] Prove that the [journal](include/ramune/storage/journal.hpp) implements
+  the [storage transitions](formal/source/Channel.v) under the device contract.
+  Cover generation switches, torn bodies, fencing and recovery after gaps.
+  See the [core proof boundary](docs/source-proof.md#trust-boundary).

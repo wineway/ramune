@@ -27,9 +27,10 @@ Answer(t,k) ==
     /\ UNCHANGED <<stable,choice,pending,proposed,grants,phase,opposed,counted>>
 \* Delayed responses can arrive in any order. Only a matching term and
 \* round count, and only if the peer actually answered a probe for the key.
+Counts(live,epoch,key,t,k) == live /\ t=epoch /\ k=key
 Receive(t,k) ==
     /\ (t=T /\ k=K => sent)
-    /\ counted'=(counted \/ (phase=1 /\ t=T /\ k=K))
+    /\ counted'=(counted \/ Counts(phase=1,T,K,t,k))
     /\ UNCHANGED <<stable,choice,pending,proposed,grants,phase,opposed,sent>>
 Invalidate == /\ phase=1 /\ phase'=2 /\ counted'=FALSE /\ counted' \in BOOLEAN
               /\ UNCHANGED <<stable,choice,pending,proposed,grants,opposed,sent>>
@@ -56,7 +57,7 @@ THEOREM LedgerStep ==
     <2>1. PICK t,k \in Nat : Prepare(t,k) \/ Answer(t,k) \/ Receive(t,k) BY <1>6
     <2>2. CASE Prepare(t,k) BY <2>1,<2>2, SMT DEF Prepare, Inv, OneVote, FreshReply, Params
     <2>3. CASE Answer(t,k) BY <2>1,<2>3, SMT DEF Answer, Inv, OneVote, FreshReply, Params
-    <2>4. CASE Receive(t,k) BY <2>1,<2>4, SMT DEF Receive, Inv, OneVote, FreshReply, Params
+    <2>4. CASE Receive(t,k) BY <2>1,<2>4, SMT DEF Receive, Counts, Inv, OneVote, FreshReply, Params
     <2> QED BY <2>1,<2>2,<2>3,<2>4
 <1> QED BY <1>1,<1>2,<1>3,<1>4,<1>5,<1>6 DEF Next
 

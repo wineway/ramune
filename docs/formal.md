@@ -10,7 +10,17 @@ scripts/install_formal.sh
 cmake --build --preset release --target verify -j 4
 ```
 
-The release target builds both C++ trace programs. The `core` preset works without Okonomiyaki and runs all proofs and bounded models plus the protocol traces. It skips the C++ driver fixture and its five negative controls.
+The release target builds both C++ trace programs. The `core` preset works without Okonomiyaki and runs all TLAPS proofs and bounded models plus the protocol traces. It skips the C++ driver fixture and its five negative controls.
+
+The independent [C++ source proof](source-proof.md) uses the same CMake presets. Install its [additional prerequisites](source-proof.md#reproduction) before running these commands.
+
+```bash
+scripts/install_source.sh
+cmake --build --preset release --target verify-source
+python3 scripts/verify_source.py --build build/release --check-report
+```
+
+`verify-source` regenerates the source and specification inputs, checks the proofs with Rocq/Coq and `coqchk`, rejects mutations and compares sampled production calls against extracted code. Each target runs independently. The report records which evidence the source job actually produced.
 
 You can also run each set of checks independently.
 
@@ -54,7 +64,7 @@ A voter that acknowledged a durable prefix and later votes in a higher term must
 | [PendingProof](../formal/PendingProof.tla) | Each live batch signals at most once, after its last reply. Detaching a scope releases its remaining registrations while preserving unrelated slots. | [pending_requests](../include/ramune/detail/pending.hpp) |
 | [PrefixSafety](../formal/PrefixSafety.tla) | Supplementary proof for one term and position in a fixed voter set | Intersection of durable acknowledgments and votes |
 
-The verification run discharged **2,117 proof obligations across 23 modules**. `Safety` combines protocol history, power-loss retention, reads, and replicated state machine safety. The verification script checks local proofs separately. A mechanical proof from every possible C++ execution to the TLA+ models remains open. The proofs exclude thread scheduling, serialization, hardware behavior, liveness under unbounded failures, real-time bounds, exactly-once delivery, and application business rules.
+The verification run discharged **2,124 proof obligations across 24 modules**. [SourceSafety](../formal/SourceSafety.tla) derives `LocalRules` from the eight history premises and applies `ProtocolSafety`. The [source theorem](../formal/source/Safety.v) constructs those premises, application steps, read evidence and per-commit power histories from finite executions of the translated core. It also proves the safety conclusions in Rocq. Thread scheduling, serialization, hardware behavior, progress, real-time bounds, exactly-once delivery and application business rules remain outside the claim.
 
 ## State machine refinement
 

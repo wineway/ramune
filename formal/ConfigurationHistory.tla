@@ -23,4 +23,11 @@ Increasing == \A d,q \in D : Owner[d]=Owner[q] /\ Cap[d]<Cap[q] => Pos[d]<Pos[q]
 Recorded ==
     /\ IsFiniteSet(Genesis) /\ Increasing
     /\ \A c \in E : InitialFamily(c) /\ \A k \in 1..Tip[c] : Record(c,k)
+
+\* An entry at a compacted position still has the same logical contents.
+LogContents(logs) == \A c \in E : \A i \in 1..Tip[c] :
+    logs[c][i]=logs[W[c][i]][i]
+
+HistoryInputs == /\ Shape /\ Born /\ Received /\ Endpoints
+                 /\ DurableVotes /\ Recorded /\ Ballots /\ Media
 ============================================================================
